@@ -14,6 +14,7 @@
 | [2026-11-01：8K–128K Prefix 扫描](2026-11-01-prefix-scan-128k.md) | 480 个缓存有效样本；性能隔离存在监控缺口 | `results/prefix-scan-128k`、`results/prefix128k-*` |
 | [2026-11-02：18×9 L1 矩阵](2026-11-02-l1-matrix.md) | 未完成：v1 为 23/1620，v2 启动失败 | `results/l1-matrix-20261102-v1`、`v2` |
 | [2026-11-04：本地 dev 镜像小样本 GPU 验收](2026-11-04-dev-smoke.md) | 完成：Cold/L1/L2 各 3 个有效样本，总控验收与清理通过 | `results/dev-smoke-20261104-v3` |
+| [2026-11-04：Qwen3.5 FP8 原生双卡 L1](2026-11-04-qwen35-native-l1.md) | 完成：TP=2 默认 12 样本矩阵两轮均通过；122B/Vast 待验收 | `results/native-l1/matrix-01`、`matrix-02` |
 
 `results/` 被 Git 忽略。克隆代码不会获得原始数据，需另行保留或同步这些目录；记录中的数据链接只在数据存在的工作区可用。
 本次整理没有修改旧 CSV、分位数、日志、输入、源码快照或运行配置。

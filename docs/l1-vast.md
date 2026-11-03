@@ -2,6 +2,8 @@
 
 `run_l1.sh` 是独立的原生 L1 入口，在已经安装 SGLang 的环境（例如官方 dev 容器）内执行。它不下载 SGLang 源码、不应用 L2 补丁、不升级 Torch/CUDA；旧 `run_all.py`、`serve.sh` 和 L2 实验保持原行为。
 
+本机 35B TP=2 已完成两轮默认 12 样本矩阵，原始证据和实际镜像版本见 [真实验收记录](experiments/2026-11-04-qwen35-native-l1.md)。
+
 ## 一条命令
 
 ```bash
