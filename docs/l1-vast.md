@@ -1,0 +1,137 @@
+# Qwen3.5 多卡 L1：本机与 Vast
+
+`run_l1.sh` 是独立的原生 L1 入口，在已经安装 SGLang 的环境（例如官方 dev 容器）内执行。它不下载 SGLang 源码、不应用 L2 补丁、不升级 Torch/CUDA；旧 `run_all.py`、`serve.sh` 和 L2 实验保持原行为。
+
+## 一条命令
+
+```bash
+bash run_l1.sh \
+  --model Qwen/Qwen3.5-35B-A3B-FP8 \
+  --model-dir /models/Qwen3.5-35B-A3B-FP8 \
+  --tp 2 --data-dir /data
+```
+
+本地目录只读校验和使用，不复制权重。校验配置/tokenizer、索引全部分片、safetensors header 及 tensor 边界；这不是全权重 SHA256 校验。revision 若不能从本地 HF metadata 唯一确定则记为 unknown，不猜测。
+
+省略 `--model-dir` 从 Hugging Face 下载至 `/data/cache/models/`。首次解析远端 revision 后固定保存，后续复用同一 revision；`--revision <commit或tag>` 可显式选择其他版本。下载缓存有文件锁、结构校验和完成标记，部分下载失败可以再次补齐。下载准备阶段不计入推理时间。
+
+```bash
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --data-dir /data
+# 只读预览：不联网、不装依赖、不创建目录、不启动 GPU。
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --dry-run
+# 最小验收点
+bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
+  --prefix-lengths 2048 --suffix-lengths 128 --repeats 1 --run-id pilot-001
+```
+
+默认 P=`2048 8192`、S=`128 512`、每组合 3 个正式样本，共 12 个。`--run-id` 默认 UTC 时间加随机后缀；已存在目录直接拒绝，失败也不覆盖。还支持 `--port`（默认 39183）、`--timeout`、`--ready-timeout`、`--metrics-timeout` 和 `--mem-fraction`。P 需为 256 的倍数，P+S+1 不超过 16384；就绪后进一步核对实际 page size 与混合模型状态网格。
+
+入口检查依赖，只安装缺少的 `huggingface_hub` / `matplotlib`，使用 `--no-deps`。SGLang/Transformers 需由镜像提供；不自动替换运行时。`--no-plot` 可用于诊断，正式验收应保留默认绘图。
+
+## 计时与有效性
+
+- 单请求、单并发，TP=2/4，PP=DP=1；FP8 权重按模型配置加载，计算与 KV 为 BF16。HiCache、推测解码和 CUDA Graph 关闭，保留原生混合模型 radix cache，`extra_buffer`，decode 状态追踪间隔 256。
+- 总上下文与 Prefill chunk 为 16384；`max-prefill-tokens=16384`，KV token 上限 32768，显存比例默认 0.8。每个请求生成恰好 1 token，不因 EOS 提前停止。
+- 每组合先跑 Cold 正确性对照和一次 L1 预热。每个 L1 样本清缓存，先请求 P，再请求 P+S。前缀准备、指标等待、Cold 和预热均不进入正式统计。
+- 响应必须满足 request ID 对应、命中恰为 P、GPU device 命中 P、host/storage 命中 0、无回撤、输出 token 与 Cold 一致。预填充状态 checkpoint 的网格取实际 page size 与模型 state chunk 的最小公倍数；响应命中与真实计算计数还需同时通过，不能只依赖长度对齐。
+- 启用原生 `SGLANG_ENABLE_METRICS_DEVICE_TIMER=1` 与 `--enable-metrics-for-all-schedulers`。先用 bootstrap 请求初始化懒创建指标，再等待所有 rank 发布完整稳定快照。准备和测量的每个请求前后分别读 `/metrics`。
+- 每 rank 的 `cuda_graph_passes_total{mode="prefill_none"}` 增量必须为 1；`realtime_tokens_total{mode="prefill_compute"}` 和 `prefill_effective_tokens_total{mode="input"}` 增量必须等于实际新计算 token（L1 为 S）；device_hit 增量为 P，host/storage 为 0。计数和时间可能异步发布，等待全部 rank 到齐并稳定 0.4 秒才使用差值。
+- 每 rank 保存 `forward_execution_seconds_total{category="extend"}` 前后值与差值，汇总取各 rank 最大值。它是 CUDA Forward 流区间，包含通信/等待，不是纯 kernel 时间，也不是多卡时间之和。HTTP 延迟另外保存。
+- 缺指标、计数多增/倒退、前缀重算、超时和输出不一致均失败并保存证据，不降级为 HTTP 计时，不挑选较快样本，也不自动重试覆盖异常。修复原因后使用新 run ID。
+
+串行请求和独占服务使指标差值能对应请求，但本流程不证明共享主机没有系统级干扰。3 次重复用于流程验收，不足以代表稳定的性能分布。
+
+## 文件、失败与清理
+
+每轮在 `/data/results/<run-id>/` 保存：
+
+| 文件 | 内容 |
+|---|---|
+| `run.json` | 状态、失败阶段、有效样本数、清理结果 |
+| `runtime.json` / `launch.json` / `server-info.json` | 实际运行时版本、GPU、命令、解析后服务参数 |
+| `model.json` / `config.json` / `inputs.json` | 模型 revision 与结构清单、任务参数、精确输入 IDs |
+| `responses.jsonl` | 所有控制、生成和原始 Prometheus 响应，含阶段与时间 |
+| `rank-metrics.jsonl` / `rank-metrics.csv` | 每请求所有 rank 的计数与时间原值/差值 |
+| `samples.csv` / `summary.csv` / `timing.png` | 逐样本、Median/P95（线性插值）、GPU/HTTP 图 |
+| `server.log` / `error.txt` / `code/` | 服务日志、失败 traceback、执行代码快照 |
+
+仅终态 `status=complete`、`service_cleaned=true` 且有效样本数满足矩阵才通过。失败早于测量时不会有 CSV/图。SIGINT/SIGTERM 保留状态，并只停止本次新建的服务进程组。SIGKILL/主机断电不能保证执行清理，应查看状态与容器后再运行。
+
+## 本机：开发目录与运行目录分开
+
+开发 worktree 放在原项目旁边：`/home/hdwang/Workspace/sglang_prj/hicache-experiments-vast-l1`，分支 `feat/vast-prefill-l1`。不改变原项目的 `main`。
+
+本机 NFS 路径曾被 Docker daemon 拒绝挂载。包装脚本将代码快照放到本地磁盘，模型直接只读挂载，不移动开发目录：
+
+```bash
+python3 scripts/run_l1_local.py --run-id local-matrix-001
+# 默认物理 GPU 2、3；最小用例：
+python3 scripts/run_l1_local.py --run-id local-pilot-001 -- \
+  --prefix-lengths 2048 --suffix-lengths 128 --repeats 1
+```
+
+默认运行根目录 `/tmp/hicache-l1-runtime`；其中 `data/` 复用编译/模型缓存，`tasks/<run-id>/project/` 是每轮代码快照。可用 `--runtime-dir /state/partition/hdwang/hicache-l1-runtime` 指定更持久的本地磁盘。`/tmp` 可能随主机清理或重启丢失，包装脚本在容器退出后自动将结果归档回 worktree 的 `results/native-l1/<run-id>/`。原始结果同时留在运行目录，容器删除不删除 bind mount。
+
+包装脚本重新检查 GPU 空闲、固定本次实际镜像 ID、只清理创建的容器，并在 `outer.json` 记录镜像摘要、物理 GPU 与 Git 状态。GPU 不空闲时拒绝启动，不停止其他任务。内层 `run_l1.sh` 无法自行证明外层镜像摘要，直接运行时请另外记录镜像，或通过 `L1_IMAGE_REFERENCE` 提供。
+
+## Vast：待目标平台验收
+
+122B 的 [TP=2 配置](../configs/l1/qwen35-122b-tp2.json) 和 [TP=4 配置](../configs/l1/qwen35-122b-tp4.json) 都标为 **pending**。本机 35B 双卡验收不替代 122B 在每卡 96 GB RTX PRO 6000 Blackwell 上的容量、内核兼容性和性能验收。本轮不创建/租赁实例，不发布仓库。
+
+1. 创建实例时核对 GPU 型号、每卡显存、卡数和磁盘空间，选择 `lmsysorg/sglang:dev`、SSH 模式。记录实际镜像摘要；`dev` 会变化，不能把同名标签当成相同环境。有关启动字段见 [Vast Template Settings](https://docs.vast.ai/guides/templates/template-settings)。
+2. 挂载实际持久卷到 `/data`，用 `df -h /data` 核对。模型权重、下载临时空间和编译缓存都需预留空间。仅命名为 `/data` 不会自动成为持久卷。普通容器存储会随实例销毁删除；Vast 本地卷可保留，但绑定同一物理主机，见 [Vast Storage Types](https://docs.vast.ai/guides/instances/storage/types)。
+3. 在本地打包已提交项目并上传（替换 HOST/PORT，使用实例页面给出的 SSH 地址）：
+
+```bash
+git archive --format=tar.gz --output=/tmp/hicache-l1-project.tar.gz HEAD
+scp -P PORT /tmp/hicache-l1-project.tar.gz root@HOST:/data/
+ssh -p PORT root@HOST
+mkdir -p /data/project
+tar -xzf /data/hicache-l1-project.tar.gz -C /data/project
+cd /data/project
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --data-dir /data
+```
+
+TP=2 只修改 `--tp 2`，仍需重新验收。实例内直接调用入口，不需要 Docker 套 Docker。第一次先跑一个 P/S 点，确认日志/计数/输出正确后再跑默认矩阵。
+
+4. 项目已上传且验证可执行后，可在 On-start Script 使用以下内容。使用 `nohup` 启动独立总控，日志与结果都留在卷内；实例重启时生成新 run ID：
+
+```bash
+mkdir -p /data/launcher-logs
+cd /data/project
+nohup bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --data-dir /data \
+  > /data/launcher-logs/latest.log 2>&1 < /dev/null &
+```
+
+需要从自有仓库自动拉取时，将下面示例中的地址与 **完整 commit SHA** 填好后，再接上述启动段。脚本不发布仓库，也不处理交互登录。私有仓库认证按实际账户安全配置，不把 token 写入项目或模板：
+
+```bash
+set -eu
+L1_REPO_URL='填写自己的仓库地址'
+L1_COMMIT='填写完整提交SHA'
+L1_PROJECT="/data/checkouts/$L1_COMMIT"
+if [ ! -d "$L1_PROJECT/.git" ]; then
+  git clone --no-checkout "$L1_REPO_URL" "$L1_PROJECT"
+fi
+git -C "$L1_PROJECT" fetch origin "$L1_COMMIT"
+git -C "$L1_PROJECT" checkout --detach "$L1_COMMIT"
+cd "$L1_PROJECT"
+nohup bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --data-dir /data \
+  > /data/l1-launch.log 2>&1 < /dev/null &
+```
+
+5. 检查 `/data/results/<run-id>/run.json`，先取回完整证据再销毁实例。总控只清理推理服务，不停止云实例计费：
+
+```bash
+scp -P PORT -r root@HOST:/data/results ./vast-l1-results
+```
+
+## CPU 验证
+
+```bash
+bash -n run_l1.sh
+python3 run_experiment.py self-test
+python3 -m unittest discover -s tests -v
+```
+
+测试覆盖 TP=2/4 指标、缺 rank、异步发布、前缀重算、重复 Forward、计数回退、模型缺片、启动失败、信号清理与目录防覆盖，并运行原有回归。CPU 测试不能替代真实 GPU 测量。

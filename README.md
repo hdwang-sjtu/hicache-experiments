@@ -2,6 +2,8 @@
 
 比较相同输入 P+S 的 Cold、GPU L1 命中和 CPU L2 恢复性能。P 是历史 Prefix，S 是新增 Suffix；`1K=1024 tokens`。
 
+Qwen3.5 FP8 多卡仅测原生 L1，请使用独立入口 `bash run_l1.sh`，见 [本机与 Vast 使用说明](docs/l1-vast.md)。该入口使用镜像内 SGLang，支持 TP=2/4，不应用下文 L2 补丁；旧入口行为不变。
+
 可通过总控运行完整任务，也可分别使用三个下层入口：
 
 | 入口 | 职责 | 在哪里运行 |
