@@ -16,6 +16,7 @@
 | [2026-11-04：本地 dev 镜像小样本 GPU 验收](2026-11-04-dev-smoke.md) | 完成：Cold/L1/L2 各 3 个有效样本，总控验收与清理通过 | `results/dev-smoke-20261104-v3` |
 | [2026-11-04：Qwen3.5 FP8 原生双卡 L1](2026-11-04-qwen35-native-l1.md) | 完成：TP=2 默认 12 样本矩阵两轮均通过；122B/Vast 待验收 | `results/native-l1/matrix-01`、`matrix-02` |
 | [2026-11-04：云端 EP 与服务容量移植](2026-11-04-ep-capacity-port.md) | 完成：29 项 CPU 测试；35B TP=2 的 EP=1/2 小点与 EP=2 的 32K 前缀共 3 个有效样本 | `results/native-l1/ep-port-20261104-*` |
+| [2026-11-05：122B TP=4、EP=4 的 128K+2048](2026-11-05-qwen122b-tp4-ep4-128k.md) | 失败：模型及容量检查通过，首个 128K bootstrap Prefill 在四个 rank 的 MoE 临时张量分配处 OOM；0 个有效样本，清理通过 | `results/native-l1/qwen122b-tp4-ep4-p128k-s2048-20261105-001` |
 
 `results/` 被 Git 忽略。克隆代码不会获得原始数据，需另行保留或同步这些目录；记录中的数据链接只在数据存在的工作区可用。
 本次整理没有修改旧 CSV、分位数、日志、输入、源码快照或运行配置。

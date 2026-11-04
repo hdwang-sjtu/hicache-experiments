@@ -6,6 +6,8 @@
 
 云端 EP 与服务容量配置已移植；本机 EP=1/2 小点和 EP=2 的 32K 前缀用例均通过，见 [移植验收记录](experiments/2026-11-04-ep-capacity-port.md)。
 
+122B 在本机四张 RTX 6000 Ada 上已直接实测 TP=4、EP=4、P=128K、S=2048：模型加载和自动容量检查通过，但首个长前缀 bootstrap 请求在 MoE 临时张量分配处 OOM，未进入 L1 正式采样。详见 [128K 失败实测记录](experiments/2026-11-05-qwen122b-tp4-ep4-128k.md)；自动扩大容量不代表长 Prefill 的运行显存一定足够。
+
 ## 一条命令
 
 ```bash
