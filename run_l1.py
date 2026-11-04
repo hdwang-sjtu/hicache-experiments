@@ -29,6 +29,7 @@ from run_all import ensure_port_free, named, TaskInterrupted
 
 PROJECT = Path(__file__).resolve().parent
 DEFAULT_CONTEXT = 16384
+DEFAULT_CHUNK_LIMIT = 32768
 CONTEXT_ALIGNMENT = 2048
 CACHE_ENV = {'HF_HOME': 'huggingface', 'XDG_CACHE_HOME': 'xdg', 'MPLCONFIGDIR': 'matplotlib',
              'TRITON_CACHE_DIR': 'triton', 'TORCH_EXTENSIONS_DIR': 'torch-extensions',
@@ -238,9 +239,12 @@ def resolve_capacity(args):
     if args.max_total_tokens < required:
         raise ValueError(f'P+S+1={required} 超过 --max-total-tokens={args.max_total_tokens}')
     if args.chunked_prefill_size is None:
-        args.chunked_prefill_size = args.context_length
-    if not max(args.suffix_lengths) <= args.chunked_prefill_size <= args.context_length:
-        raise ValueError('--chunked-prefill-size 必须介于最大 S 与 context-length 之间，确保正式 L1 一次 Forward')
+        args.chunked_prefill_size = min(args.context_length, DEFAULT_CHUNK_LIMIT)
+    if max(args.suffix_lengths) > args.chunked_prefill_size:
+        raise ValueError(f'最大 S={max(args.suffix_lengths)} 超过 chunk={args.chunked_prefill_size}；'
+                         '正式 L1 需一次 Forward，请显式增大 --chunked-prefill-size（不超过 context-length）')
+    if args.chunked_prefill_size > args.context_length:
+        raise ValueError('--chunked-prefill-size 不能超过 context-length')
     if args.chunked_prefill_size < required - 1 and args.chunked_prefill_size % 256:
         raise ValueError('分块 Prefill 的 chunk 必须为 256 的整数倍，以对齐混合模型 checkpoint')
     return required
@@ -607,7 +611,7 @@ def parser():
     p.add_argument('--context-length', type=driver.positive_length,
                    help='默认按最大 P+S+1 向上对齐 2048，至少 16384；同时设置 Prefill budget')
     p.add_argument('--chunked-prefill-size', type=driver.positive_length,
-                   help='默认等于 context-length；可设 32k/64k 分块准备与 Cold，必须不小于最大 S')
+                   help='默认 min(context-length, 32768)，长 Prefill 自动按 32K 分块；可显式覆盖，必须不小于最大 S')
     p.add_argument('--max-total-tokens', type=driver.positive_length,
                    help='KV token 容量上限；默认 max(32768, context-length)，必须容纳最大 P+S+1')
     p.add_argument('--ready-timeout', type=float, default=1200)

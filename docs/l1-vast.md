@@ -40,17 +40,17 @@ bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
 
 `--ep` 默认 1，支持 EP=1 或 EP=TP：`--tp 2 --ep 2` 使用同两张 GPU；`--tp 4 --ep 4` 使用四张 GPU。当前不接受 TP=4/EP=2。PP、普通 DP、Attention DP、MoE DP 均为 1。EP 改变 MoE 专家的分布，不放宽缓存命中或实际计算量的检查；各 rank 的 EP 标签必须符合所选拓扑。MoE backend 沿用镜像的自动选择，配置保存在 `server-info.json`（可能仍显示 `auto`），实际 kernel 路径结合 `server.log` 核对；后端不支持所选 EP 时会失败，不自动切换并混合实验结果。
 
-16K 是此前的小矩阵服务设置，不是模型原生上下文上限。现在可调整以下两个参数，仍服从模型的原生长度限制，不修改模型文件或 RoPE：
+16K 是此前的小矩阵服务设置，不是模型原生上下文上限。以下参数分别控制总容量和每次 Prefill 的计算量，仍服从模型的原生长度限制，不修改模型文件或 RoPE：
 
 | 参数 | 默认行为 |
 |---|---|
 | `--context-length` | 最大 P+S+1 向上对齐 2048，至少为 16384；同时设置 `max-prefill-tokens` |
 | `--max-total-tokens` | `max(32768, context_length)`；这是请求的 KV token 容量上限，启动后还需核验实际容量 |
-| `--chunked-prefill-size` | 默认等于 context-length；可独立指定 32k/64k，让准备与 Cold 分块。必须不小于最大 S、不大于 context-length；发生分块时须为 256 的倍数，并通过实际 checkpoint 网格检查 |
+| `--chunked-prefill-size` | 默认 `min(context_length, 32768)`，长 Prefill 自动按 32K 分块；显式参数优先，可指定 64k 等值。必须不小于最大 S、不大于 context-length；发生分块时须为 256 的倍数，并通过实际 checkpoint 网格检查 |
 
-上下文与 KV 上限都必须容纳最大 P+S+1；启动后 `/server_info` 的实际 `max_total_num_tokens` 缺失或不足也会拒绝采样。默认小矩阵仍使用 16384/32768。例如 P=32768、S=512 需要 33281 tokens，默认服务上下文、chunk 和 KV 上限均为 34816。长输入可显式缩小 chunk 来降低动态显存占用；上下文和 KV 容量保持不变。脚本不会自动缩短输入或放宽计数检查。
+上下文与 KV 上限都必须容纳最大 P+S+1；启动后 `/server_info` 的实际 `max_total_num_tokens` 缺失或不足也会拒绝采样。默认小矩阵仍使用 16384-token 上下文与 chunk、32768-token KV 上限。例如 P=32768、S=512 需要 33281 tokens，默认上下文和 KV 上限为 34816，chunk 为 32768。分块依据是实际未缓存的 Prefill 计算量：请求总长度超过 32K、但命中前缀后 S 不超过 32K 时，正式 L1 仍只需一次 Forward。
 
-例如 P=128K、S=2048 时，`--chunked-prefill-size 32k` 对应前缀准备 4 次 Forward、Cold 对照 5 次，命中 P 后的正式 suffix 请求仍为 1 次。64K chunk 对应准备 2 次、Cold 3 次、正式 1 次。每个请求的原始指标保留预期和实际 Forward 次数，准备与 Cold 的累计时间不进入正式统计。固定 chunk 才能检查这些次数，因此不接受动态分块；单次正式 S 超过 chunk 的配置也直接拒绝。
+例如 P=128K、S=2048 时，不传 chunk 参数即使用 32K：前缀准备 4 次 Forward、Cold 对照 5 次，命中 P 后的正式 suffix 请求仍为 1 次；上下文和 KV 上限仍自动设置为 135168。显式传入 `--chunked-prefill-size 64k` 时，对应准备 2 次、Cold 3 次、正式 1 次。每个请求的原始指标保留预期和实际 Forward 次数，准备与 Cold 的累计时间不进入正式统计。固定 chunk 才能检查这些次数，因此不接受动态分块；S 超过所选 chunk 时明确报错，需显式增大 chunk，不能自动改变正式 L1 的单次 Forward 计时语义。
 
 ```bash
 # Vast 两卡 EP=2 最小用例；没有 --model-dir 时下载或复用固定版本缓存。
@@ -59,10 +59,9 @@ bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
 # 先只读预览长输入对应的容量与完整启动参数。
 bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
   --prefix-lengths 32k --suffix-lengths 512 --repeats 1 --dry-run
-# 分块长前缀；此命令仍需目标 GPU 实测，不能由 dry-run 判断显存够用。
+# 默认按 32K 分块长前缀；目标 GPU 仍需实测，不能由 dry-run 判断显存够用。
 bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --ep 4 \
-  --prefix-lengths 128k --suffix-lengths 2048 --repeats 1 \
-  --chunked-prefill-size 32k --dry-run
+  --prefix-lengths 128k --suffix-lengths 2048 --repeats 1 --dry-run
 ```
 
 入口检查依赖，只安装缺少的 `huggingface_hub` / `matplotlib`，使用 `--no-deps`。SGLang/Transformers 需由镜像提供；不自动替换运行时。`--no-plot` 可用于诊断，正式验收应保留默认绘图。

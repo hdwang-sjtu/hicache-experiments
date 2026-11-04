@@ -145,20 +145,34 @@ class CapacityTests(unittest.TestCase):
             with self.subTest(chunk=bad), self.assertRaises(ValueError):
                 self.preview(*base, '--chunked-prefill-size', bad)
 
-    def test_defaults_and_single_forward_budget_for_long_input(self):
-        for argv, required, context, kv in (
-            ([], 8705, 16384, 32768),
-            (['--prefix-lengths', '16k', '--suffix-lengths', '128'], 16513, 18432, 32768),
-            (['--prefix-lengths', '32k', '--suffix-lengths', '512'], 33281, 34816, 34816),
+    def test_defaults_cap_chunks_without_limiting_context(self):
+        for argv, required, context, kv, chunk in (
+            ([], 8705, 16384, 32768, 16384),
+            (['--prefix-lengths', '16k', '--suffix-lengths', '128'], 16513, 18432, 32768, 18432),
+            (['--prefix-lengths', '32k', '--suffix-lengths', '512'], 33281, 34816, 34816, 32768),
+            (['--prefix-lengths', '128k', '--suffix-lengths', '2048'], 133121, 135168, 135168, 32768),
         ):
             with self.subTest(argv=argv):
                 result = self.preview(*argv)
                 self.assertEqual((result['required_tokens'], result['context_length'], result['max_total_tokens']),
                                  (required, context, kv))
                 command = result['command']
-                for flag in ('--context-length', '--chunked-prefill-size', '--max-prefill-tokens'):
+                for flag in ('--context-length', '--max-prefill-tokens'):
                     self.assertEqual(command[command.index(flag) + 1], str(context))
+                self.assertEqual(command[command.index('--chunked-prefill-size') + 1], str(chunk))
+                self.assertEqual(result['chunked_prefill_size'], chunk)
                 self.assertEqual(command[command.index('--max-total-tokens') + 1], str(kv))
+
+    def test_default_matches_explicit_32k_and_suffix_requires_override(self):
+        base = ['--prefix-lengths', '128k', '--suffix-lengths', '2048', '--run-id', 'chunk-default']
+        self.assertEqual(self.preview(*base), self.preview(*base, '--chunked-prefill-size', '32k'))
+        at_limit = self.preview('--prefix-lengths', '128k', '--suffix-lengths', '32k')
+        self.assertEqual(at_limit['chunked_prefill_size'], 32768)
+        oversized = ['--prefix-lengths', '128k', '--suffix-lengths', '32769']
+        with self.assertRaisesRegex(ValueError, '显式增大 --chunked-prefill-size'):
+            self.preview(*oversized)
+        explicit = self.preview(*oversized, '--chunked-prefill-size', '64k')
+        self.assertEqual(explicit['chunked_prefill_size'], 65536)
 
     def test_output_token_and_explicit_capacity_boundaries(self):
         # The prompt fits at 2176, but the one generated token still needs room.
@@ -181,7 +195,7 @@ class CapacityTests(unittest.TestCase):
         job.model = {'state_chunk_size': 64}
         info = dict(tp_size=2, ep_size=2, pp_size=1, dp_size=1, moe_dp_size=1, attn_dp_size=1,
                     dtype='bfloat16', kv_cache_dtype='bfloat16', context_length=34816,
-                    chunked_prefill_size=34816, max_prefill_tokens=34816, max_total_tokens=34816,
+                    chunked_prefill_size=32768, max_prefill_tokens=34816, max_total_tokens=34816,
                     enable_metrics=True, enable_metrics_for_all_schedulers=True, disable_cuda_graph=True,
                     disable_radix_cache=False, enable_hierarchical_cache=False,
                     mamba_radix_cache_strategy='extra_buffer', mamba_track_interval=256,
@@ -264,6 +278,23 @@ class ChunkedRequestTests(unittest.TestCase):
         job.rank_writer = Mock()
         job.client = Mock()
         return job
+
+    def test_default_32k_boundary_counts_actual_compute(self):
+        job = self.job()
+        job.args = l1.parser().parse_args(['--prefix-lengths', '32k', '--suffix-lengths', '512'])
+        l1.resolve_capacity(job.args)
+        before = l1.parse_metrics(metrics(2), 2)
+        for compute, passes in ((32767, 1), (32768, 1), (32769, 2)):
+            with self.subTest(compute=compute):
+                job.client.generate.return_value = (
+                    dict(meta_info=dict(id='cold', prompt_tokens=compute, completion_tokens=1,
+                                        cached_tokens=0, num_retractions=0), output_ids=[42]), 50, 'cold')
+                job.metrics = Mock(side_effect=[before, l1.parse_metrics(
+                    metrics(2, 1.03, 1 + passes, 2048 + compute), 2)])
+                job.request([0] * compute, 0, 'case:cold', allow_chunking=True)
+                record = json.loads(job.rank_log.getvalue().splitlines()[-1])
+                self.assertEqual(record['expected_passes'], passes)
+                self.assertEqual(record['deltas']['0']['compute'], compute)
 
     def test_cold_counts_partial_last_chunk(self):
         job = self.job()
