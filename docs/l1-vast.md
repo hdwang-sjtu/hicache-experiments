@@ -42,10 +42,13 @@ bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
 
 | 参数 | 默认行为 |
 |---|---|
-| `--context-length` | 最大 P+S+1 向上对齐 2048，至少为 16384；同时设置 Prefill chunk 和 `max-prefill-tokens` |
+| `--context-length` | 最大 P+S+1 向上对齐 2048，至少为 16384；同时设置 `max-prefill-tokens` |
 | `--max-total-tokens` | `max(32768, context_length)`；这是请求的 KV token 容量上限，启动后还需核验实际容量 |
+| `--chunked-prefill-size` | 默认等于 context-length；可独立指定 32k/64k，让准备与 Cold 分块。必须不小于最大 S、不大于 context-length；发生分块时须为 256 的倍数，并通过实际 checkpoint 网格检查 |
 
-两个设置都必须容纳最大 P+S+1；启动后 `/server_info` 的实际 `max_total_num_tokens` 缺失或不足也会拒绝采样。默认小矩阵仍使用 16384/32768。例如 P=32768、S=512 需要 33281 tokens，默认服务上下文、chunk 和 KV 上限均为 34816。保持大 chunk 是为确保每请求一次 Prefill Forward；长输入的激活显存需求仍可能导致 OOM，脚本不会自动缩小 chunk、缩短输入或放宽计数检查。
+上下文与 KV 上限都必须容纳最大 P+S+1；启动后 `/server_info` 的实际 `max_total_num_tokens` 缺失或不足也会拒绝采样。默认小矩阵仍使用 16384/32768。例如 P=32768、S=512 需要 33281 tokens，默认服务上下文、chunk 和 KV 上限均为 34816。长输入可显式缩小 chunk 来降低动态显存占用；上下文和 KV 容量保持不变。脚本不会自动缩短输入或放宽计数检查。
+
+例如 P=128K、S=2048 时，`--chunked-prefill-size 32k` 对应前缀准备 4 次 Forward、Cold 对照 5 次，命中 P 后的正式 suffix 请求仍为 1 次。64K chunk 对应准备 2 次、Cold 3 次、正式 1 次。每个请求的原始指标保留预期和实际 Forward 次数，准备与 Cold 的累计时间不进入正式统计。固定 chunk 才能检查这些次数，因此不接受动态分块；单次正式 S 超过 chunk 的配置也直接拒绝。
 
 ```bash
 # Vast 两卡 EP=2 最小用例；没有 --model-dir 时下载或复用固定版本缓存。
@@ -54,6 +57,10 @@ bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
 # 先只读预览长输入对应的容量与完整启动参数。
 bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
   --prefix-lengths 32k --suffix-lengths 512 --repeats 1 --dry-run
+# 分块长前缀；此命令仍需目标 GPU 实测，不能由 dry-run 判断显存够用。
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 4 --ep 4 \
+  --prefix-lengths 128k --suffix-lengths 2048 --repeats 1 \
+  --chunked-prefill-size 32k --dry-run
 ```
 
 入口检查依赖，只安装缺少的 `huggingface_hub` / `matplotlib`，使用 `--no-deps`。SGLang/Transformers 需由镜像提供；不自动替换运行时。`--no-plot` 可用于诊断，正式验收应保留默认绘图。
@@ -61,11 +68,11 @@ bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
 ## 计时与有效性
 
 - 单请求、单并发，TP=2/4，EP=1 或 EP=TP，PP=DP=1；FP8 权重按模型配置加载，计算与 KV 为 BF16。HiCache、推测解码和 CUDA Graph 关闭，保留原生混合模型 radix cache，`extra_buffer`，decode 状态追踪间隔 256。
-- 总上下文、Prefill chunk 和预算采用上面的服务长度设置；默认小矩阵为 16384，KV token 上限 32768，显存比例默认 0.8。每个请求生成恰好 1 token，不因 EOS 提前停止。
+- 总上下文和预算采用上面的服务长度设置，chunk 可独立缩小；默认小矩阵为 16384，KV token 上限 32768，显存比例默认 0.8。每个请求生成恰好 1 token，不因 EOS 提前停止。
 - 每组合先跑 Cold 正确性对照和一次 L1 预热。每个 L1 样本清缓存，先请求 P，再请求 P+S。前缀准备、指标等待、Cold 和预热均不进入正式统计。
 - 响应必须满足 request ID 对应、命中恰为 P、GPU device 命中 P、host/storage 命中 0、无回撤、输出 token 与 Cold 一致。预填充状态 checkpoint 的网格取实际 page size 与模型 state chunk 的最小公倍数；响应命中与真实计算计数还需同时通过，不能只依赖长度对齐。
 - 启用原生 `SGLANG_ENABLE_METRICS_DEVICE_TIMER=1` 与 `--enable-metrics-for-all-schedulers`。先用 bootstrap 请求初始化懒创建指标，再等待所有 rank 发布完整稳定快照。准备和测量的每个请求前后分别读 `/metrics`。
-- 每 rank 的 `cuda_graph_passes_total{mode="prefill_none"}` 增量必须为 1；`realtime_tokens_total{mode="prefill_compute"}` 和 `prefill_effective_tokens_total{mode="input"}` 增量必须等于实际新计算 token（L1 为 S）；device_hit 增量为 P，host/storage 为 0。计数和时间可能异步发布，等待全部 rank 到齐并稳定 0.4 秒才使用差值。
+- 每 rank 的 `cuda_graph_passes_total{mode="prefill_none"}` 增量：正式 L1 和 L1 预热必须为 1，准备/Cold 必须为新计算 token 数除以 chunk 后向上取整；`realtime_tokens_total{mode="prefill_compute"}` 和 `prefill_effective_tokens_total{mode="input"}` 增量必须等于完整请求的新计算量（L1 为 S）；L1 的 device_hit 增量为 P，准备/Cold 为 0，host/storage 均为 0。计数和时间可能异步发布，等待全部 rank 到齐并稳定 0.4 秒才使用差值；请求内部继续分块不算外部前缀缓存命中。
 - 每 rank 保存 `forward_execution_seconds_total{category="extend"}` 前后值与差值，汇总取各 rank 最大值。它是 CUDA Forward 流区间，包含通信/等待，不是纯 kernel 时间，也不是多卡时间之和。HTTP 延迟另外保存。
 - 缺指标、计数多增/倒退、前缀重算、超时和输出不一致均失败并保存证据，不降级为 HTTP 计时，不挑选较快样本，也不自动重试覆盖异常。修复原因后使用新 run ID。
 
@@ -81,7 +88,7 @@ bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
 | `runtime.json` / `launch.json` / `server-info.json` | 实际运行时版本、GPU、命令、解析后服务参数 |
 | `model.json` / `config.json` / `inputs.json` | 模型 revision 与结构清单、任务参数、精确输入 IDs |
 | `responses.jsonl` | 所有控制、生成和原始 Prometheus 响应，含阶段与时间 |
-| `rank-metrics.jsonl` / `rank-metrics.csv` | 每请求所有 rank 的计数与时间原值/差值；CSV 增加已验证的 `moe_ep_rank`，原始标签保存在 `responses.jsonl` |
+| `rank-metrics.jsonl` / `rank-metrics.csv` | 每请求所有 rank 的计数与时间原值/差值；包含 `expected_passes` 与已验证的 `moe_ep_rank`，原始标签保存在 `responses.jsonl` |
 | `samples.csv` / `summary.csv` / `timing.png` | 逐样本、Median/P95（线性插值）、GPU/HTTP 图 |
 | `server.log` / `error.txt` / `code/` | 服务日志、失败 traceback、执行代码快照 |
 

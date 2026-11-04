@@ -86,8 +86,8 @@ def parse_metrics(text, tp, ep=1):
     return result
 
 
-def metric_delta(before, after, compute, cached):
-    expected = dict(passes=1, compute=compute, input=compute, device=cached, host=0, storage=0)
+def metric_delta(before, after, compute, cached, *, expected_passes=1):
+    expected = dict(passes=expected_passes, compute=compute, input=compute, device=cached, host=0, storage=0)
     deltas = {}
     pending = []
     for rank in before:
@@ -108,7 +108,7 @@ def metric_delta(before, after, compute, cached):
 
 
 def settle_metrics(fetch, tp, timeout, before=None, compute=None, cached=None,
-                   stable_seconds=.4, poll=.05, ep=1):
+                   stable_seconds=.4, poll=.05, ep=1, expected_passes=1):
     """先等待所有计数/事件发布，再要求完整快照稳定；不发送额外推理刷新指标。"""
     deadline = time.monotonic() + timeout
     previous = None
@@ -118,7 +118,7 @@ def settle_metrics(fetch, tp, timeout, before=None, compute=None, cached=None,
         try:
             snapshot = parse_metrics(fetch(), tp, ep)
             if before is not None:
-                metric_delta(before, snapshot, compute, cached)
+                metric_delta(before, snapshot, compute, cached, expected_passes=expected_passes)
             now = time.monotonic()
             if snapshot != previous:
                 previous, since = snapshot, now
@@ -237,6 +237,12 @@ def resolve_capacity(args):
         raise ValueError(f'P+S+1={required} 超过 --context-length={args.context_length}')
     if args.max_total_tokens < required:
         raise ValueError(f'P+S+1={required} 超过 --max-total-tokens={args.max_total_tokens}')
+    if args.chunked_prefill_size is None:
+        args.chunked_prefill_size = args.context_length
+    if not max(args.suffix_lengths) <= args.chunked_prefill_size <= args.context_length:
+        raise ValueError('--chunked-prefill-size 必须介于最大 S 与 context-length 之间，确保正式 L1 一次 Forward')
+    if args.chunked_prefill_size < required - 1 and args.chunked_prefill_size % 256:
+        raise ValueError('分块 Prefill 的 chunk 必须为 256 的整数倍，以对齐混合模型 checkpoint')
     return required
 
 
@@ -246,7 +252,7 @@ def server_command(args, model, identity):
             '--host', '127.0.0.1', '--port', str(args.port), '--tp-size', str(args.tp),
             '--ep-size', str(args.ep),
             '--pp-size', '1', '--dp-size', '1', '--dtype', 'bfloat16', '--kv-cache-dtype', 'bfloat16',
-            '--context-length', str(args.context_length), '--chunked-prefill-size', str(args.context_length),
+            '--context-length', str(args.context_length), '--chunked-prefill-size', str(args.chunked_prefill_size),
             '--max-prefill-tokens', str(args.context_length), '--max-running-requests', '1',
             '--max-total-tokens', str(args.max_total_tokens), '--mem-fraction-static', str(args.mem_fraction),
             '--disable-cuda-graph', '--enable-metrics', '--enable-metrics-for-all-schedulers',
@@ -347,7 +353,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
         expected = dict(tp_size=self.args.tp, ep_size=self.args.ep, pp_size=1, dp_size=1,
                         moe_dp_size=1, attn_dp_size=1, dtype='bfloat16',
                         kv_cache_dtype='bfloat16', context_length=self.args.context_length,
-                        chunked_prefill_size=self.args.context_length,
+                        chunked_prefill_size=self.args.chunked_prefill_size,
                         max_prefill_tokens=self.args.context_length,
                         max_total_tokens=self.args.max_total_tokens,
                         enable_metrics=True, enable_metrics_for_all_schedulers=True,
@@ -361,6 +367,8 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             raise RuntimeError('不支持推测解码或 DP attention')
         if info.get('enable_prefill_cuda_graph'):
             raise RuntimeError('Prefill CUDA Graph 必须关闭')
+        if info.get('enable_dynamic_chunking'):
+            raise RuntimeError('不支持动态 chunk：准备/Cold 的 Forward 次数需按固定 chunk 校验')
         required = max(self.args.prefix_lengths) + max(self.args.suffix_lengths) + 1
         capacity = info.get('max_total_num_tokens')
         if type(capacity) is not int or capacity < required:
@@ -368,38 +376,48 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
         grid = math.lcm(int(info['page_size']), self.model['state_chunk_size'])
         if any(p % grid for p in self.args.prefix_lengths):
             raise RuntimeError(f'P 未对齐原生混合缓存 checkpoint grid={grid}')
+        if self.args.chunked_prefill_size < required - 1 and self.args.chunked_prefill_size % grid:
+            raise RuntimeError(f'chunk 未对齐原生混合缓存 checkpoint grid={grid}')
         self.state['checkpoint'] = dict(page_size=info['page_size'], state_chunk_size=self.model['state_chunk_size'],
                                         prefill_grid=grid, decode_track_interval=info['mamba_track_interval'])
         self.state['parallelism'] = dict(tp=self.args.tp, ep=self.args.ep, pp=1, dp=1)
         self.state['capacity'] = dict(required_tokens=required, context_length=self.args.context_length,
+                                      chunked_prefill_size=self.args.chunked_prefill_size,
                                       requested_max_total_tokens=self.args.max_total_tokens,
                                       actual_max_total_tokens=capacity)
         self.phase('server_ready')
 
-    def metrics(self, stage, before=None, compute=None, cached=None):
+    def metrics(self, stage, before=None, compute=None, cached=None, *, expected_passes=1):
         return settle_metrics(lambda: self.client.request('/metrics', stage=stage, parse_json=False)[0],
-                              self.args.tp, self.args.metrics_timeout, before, compute, cached, ep=self.args.ep)
+                              self.args.tp, self.args.metrics_timeout, before, compute, cached, ep=self.args.ep,
+                              expected_passes=expected_passes)
 
-    def request(self, ids, cached, stage):
+    def request(self, ids, cached, stage, *, allow_chunking=False):
+        compute = len(ids) - cached
+        chunk = self.args.chunked_prefill_size
+        if not allow_chunking and compute > chunk:
+            raise RuntimeError('正式 L1 新计算量超过 chunk，无法保证一次 Forward')
+        passes = (compute + chunk - 1) // chunk if allow_chunking else 1
         before = self.metrics(stage + ':before')
         response, latency, rid = self.client.generate(ids, 1, stage)
         # Preserve completed rank deltas even if response/output validation later fails.
-        after = self.metrics(stage + ':after', before, len(ids) - cached, cached)
-        deltas = metric_delta(before, after, len(ids) - cached, cached)
-        record = dict(stage=stage, request_id=rid, before=before, after=after, deltas=deltas)
+        after = self.metrics(stage + ':after', before, compute, cached, expected_passes=passes)
+        deltas = metric_delta(before, after, compute, cached, expected_passes=passes)
+        record = dict(stage=stage, request_id=rid, expected_passes=passes,
+                      before=before, after=after, deltas=deltas)
         self.rank_log.write(json.dumps(record) + '\n')
         self.rank_log.flush()
         for rank, delta in deltas.items():
             self.rank_writer.writerow(dict(stage=stage, request_id=rid, tp_rank=rank,
                                            moe_ep_rank=rank if self.args.ep == self.args.tp else 0,
-                                           forward_ms=delta['seconds'] * 1000, **delta))
+                                           expected_passes=passes, forward_ms=delta['seconds'] * 1000, **delta))
         self.rank_csv.flush()
         validate_response(response, len(ids), cached, rid)
         return response, latency, rid, max(d['seconds'] * 1000 for d in deltas.values())
 
     def sample(self, case, stage):
         self.client.flush()
-        self.request(case['prefix'], 0, stage + ':prepare')
+        self.request(case['prefix'], 0, stage + ':prepare', allow_chunking=True)
         return self.request(case['prefix'] + case['suffix'], len(case['prefix']), stage)
 
     def measure(self):
@@ -408,8 +426,10 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
         cases = driver.make_cases(tokenizer, self.args.prefix_lengths, self.args.suffix_lengths, driver.TEXT)
         write_json(self.root / 'inputs.json', cases)
         # Seed lazy Prometheus series and drain its events before any test baseline.
+        self.phase('bootstrap')
         self.client.flush()
-        self.client.generate(cases[0]['prefix'], 1, 'bootstrap')
+        response, _, rid = self.client.generate(cases[0]['prefix'], 1, 'bootstrap')
+        validate_response(response, len(cases[0]['prefix']), 0, rid)
         self.metrics('bootstrap:drain')
         self.phase('measuring')
         with (self.root / 'samples.csv').open('w', buffering=1) as f:
@@ -417,7 +437,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             writer.writeheader()
             for case in cases:
                 self.client.flush()
-                cold, *_ = self.request(case['prefix'] + case['suffix'], 0, case['id'] + ':cold')
+                cold, *_ = self.request(case['prefix'] + case['suffix'], 0, case['id'] + ':cold', allow_chunking=True)
                 warm, *_ = self.sample(case, case['id'] + ':warmup')
                 if cold['output_ids'] != warm['output_ids']:
                     raise RuntimeError(f"{case['id']} Cold/L1 预热输出不一致；保留 responses.jsonl 调查")
@@ -467,6 +487,8 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
         by_id = {r['request_id']: r for r in ranks}
         for row in rows:
             record = by_id[row['request_id']]
+            if record.get('expected_passes', 1) != 1:
+                raise RuntimeError('正式 L1 归档必须期望恰好一次 Forward')
             before = {int(k): v for k, v in record['before'].items()}
             after = {int(k): v for k, v in record['after'].items()}
             if set(before) != set(range(self.args.tp)) or set(after) != set(before):
@@ -530,7 +552,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             with (self.root / 'server.log').open('w') as log, (self.root / 'responses.jsonl').open('w', buffering=1) as events, (self.root / 'rank-metrics.jsonl').open('w', buffering=1) as rank_log, (self.root / 'rank-metrics.csv').open('w', buffering=1) as rank_csv:
                 self.rank_log = rank_log
                 self.rank_csv = rank_csv
-                self.rank_writer = csv.DictWriter(rank_csv, fieldnames=['stage', 'request_id', 'tp_rank', 'moe_ep_rank', 'forward_ms', *METRICS.values()])
+                self.rank_writer = csv.DictWriter(rank_csv, fieldnames=['stage', 'request_id', 'tp_rank', 'moe_ep_rank', 'expected_passes', 'forward_ms', *METRICS.values()])
                 self.rank_writer.writeheader()
                 self.client = driver.Client(self.url, self.args.timeout, events)
                 # Keep readiness calls short; generation timeout is restored after readiness.
@@ -583,7 +605,9 @@ def parser():
     p.add_argument('--port', type=int, default=39183)
     p.add_argument('--mem-fraction', type=float, default=.8)
     p.add_argument('--context-length', type=driver.positive_length,
-                   help='默认按最大 P+S+1 向上对齐 2048，至少 16384；同时设置 Prefill chunk/budget')
+                   help='默认按最大 P+S+1 向上对齐 2048，至少 16384；同时设置 Prefill budget')
+    p.add_argument('--chunked-prefill-size', type=driver.positive_length,
+                   help='默认等于 context-length；可设 32k/64k 分块准备与 Cold，必须不小于最大 S')
     p.add_argument('--max-total-tokens', type=driver.positive_length,
                    help='KV token 容量上限；默认 max(32768, context-length)，必须容纳最大 P+S+1')
     p.add_argument('--ready-timeout', type=float, default=1200)
@@ -614,6 +638,7 @@ def main(argv=None):
         print(json.dumps(dict(model_source=str(args.model_dir) if args.model_dir else 'HF download/cache',
                               output=str(args.data_dir / 'results' / args.run_id),
                               required_tokens=required, context_length=args.context_length,
+                              chunked_prefill_size=args.chunked_prefill_size,
                               max_total_tokens=args.max_total_tokens,
                               command=server_command(args, args.model_dir or '<resolved-model>', '<unique-service-id>'),
                               samples=len(args.prefix_lengths)*len(args.suffix_lengths)*args.repeats), indent=2))
