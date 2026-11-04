@@ -4,6 +4,8 @@
 
 本机 35B TP=2 已完成两轮默认 12 样本矩阵，原始证据和实际镜像版本见 [真实验收记录](experiments/2026-11-04-qwen35-native-l1.md)。
 
+云端 EP 与服务容量配置已移植；本机 EP=1/2 小点和 EP=2 的 32K 前缀用例均通过，见 [移植验收记录](experiments/2026-11-04-ep-capacity-port.md)。
+
 ## 一条命令
 
 ```bash
@@ -30,7 +32,7 @@ bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
 
 ### EP 与服务长度配置
 
-`--ep` 默认 1，支持 EP=1 或 EP=TP：`--tp 2 --ep 2` 使用同两张 GPU；`--tp 4 --ep 4` 使用四张 GPU。当前不接受 TP=4/EP=2。PP、普通 DP、Attention DP、MoE DP 均为 1。EP 改变 MoE 专家的分布，不放宽缓存命中或实际计算量的检查；各 rank 的 EP 标签必须符合所选拓扑。MoE backend 沿用镜像的自动选择，实际选择保存在 `server-info.json`；后端不支持所选 EP 时会失败，不自动切换并混合实验结果。
+`--ep` 默认 1，支持 EP=1 或 EP=TP：`--tp 2 --ep 2` 使用同两张 GPU；`--tp 4 --ep 4` 使用四张 GPU。当前不接受 TP=4/EP=2。PP、普通 DP、Attention DP、MoE DP 均为 1。EP 改变 MoE 专家的分布，不放宽缓存命中或实际计算量的检查；各 rank 的 EP 标签必须符合所选拓扑。MoE backend 沿用镜像的自动选择，配置保存在 `server-info.json`（可能仍显示 `auto`），实际 kernel 路径结合 `server.log` 核对；后端不支持所选 EP 时会失败，不自动切换并混合实验结果。
 
 16K 是此前的小矩阵服务设置，不是模型原生上下文上限。现在可调整以下两个参数，仍服从模型的原生长度限制，不修改模型文件或 RoPE：
 
@@ -63,7 +65,7 @@ bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
 - 每 rank 保存 `forward_execution_seconds_total{category="extend"}` 前后值与差值，汇总取各 rank 最大值。它是 CUDA Forward 流区间，包含通信/等待，不是纯 kernel 时间，也不是多卡时间之和。HTTP 延迟另外保存。
 - 缺指标、计数多增/倒退、前缀重算、超时和输出不一致均失败并保存证据，不降级为 HTTP 计时，不挑选较快样本，也不自动重试覆盖异常。修复原因后使用新 run ID。
 
-串行请求和独占服务使指标差值能对应请求，但本流程不证明共享主机没有系统级干扰。3 次重复用于流程验收，不足以代表稳定的性能分布。
+这里的计算 token 数是 SGLang 调度器的逻辑计数，并非逐 kernel 的独立证明；只 Extend S 个新 token 时，全注意力层仍需读取历史 KV，线性注意力层仍使用缓存状态。串行请求和独占服务使指标差值能对应请求，但本流程不证明共享主机没有系统级干扰。3 次重复用于流程验收，不足以代表稳定的性能分布。
 
 ## 文件、失败与清理
 
