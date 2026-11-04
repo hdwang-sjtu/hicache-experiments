@@ -6,9 +6,11 @@
 
 云端 EP 与服务容量配置已移植；本机 EP=1/2 小点和 EP=2 的 32K 前缀用例均通过，见 [移植验收记录](experiments/2026-11-04-ep-capacity-port.md)。
 
-122B 在本机四张 RTX 6000 Ada 上已直接实测 TP=4、EP=4、P=128K、S=2048：模型加载和自动容量检查通过，但首个长前缀 bootstrap 请求在 MoE 临时张量分配处 OOM，未进入 L1 正式采样。详见 [128K 失败实测记录](experiments/2026-11-05-qwen122b-tp4-ep4-128k.md)；自动扩大容量不代表长 Prefill 的运行显存一定足够。
+122B 在本机四张 RTX 6000 Ada 上的未分块基线（TP=4、EP=4、P=128K、S=2048）：模型加载和自动容量检查通过，但首个长前缀 bootstrap 请求在 MoE 临时张量分配处 OOM，未进入 L1 正式采样。详见 [128K 失败实测记录](experiments/2026-11-05-qwen122b-tp4-ep4-128k.md)；自动扩大容量不代表长 Prefill 的运行显存一定足够。
 
 随后仅调整 `--mem-fraction` 追加四轮：0.75、0.70、0.69 仍 OOM，0.68 的实际 KV 容量降至 111751 tokens，低于所需的 133121。详见 [静态显存比例扫描](experiments/2026-11-05-qwen122b-memfrac-sweep.md)，含完整运行期显存采样。
+
+新增独立 `--chunked-prefill-size` 后，保持显存比例 0.8，本机同一 122B 四卡用例在 32K、64K chunk 下均通过，各取得 1 个正式有效样本。准备与 Cold 分块，正式命中后的 2048-token suffix 仍为一次 Forward。详见 [分块 Prefill 验收](experiments/2026-11-05-qwen122b-chunked-prefill.md)；32K 本次采样显存余量更大，可作为长输入实验起点。
 
 ## 一条命令
 
