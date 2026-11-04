@@ -14,13 +14,42 @@ from unittest.mock import patch, Mock
 import run_l1 as l1
 
 
-def metrics(tp, seconds=1, passes=1, compute=2048, cached=0):
+def metrics(tp, seconds=1, passes=1, compute=2048, cached=0, ep=1):
     values = dict(seconds=seconds, passes=passes, compute=compute, input=compute, device=cached, host=0, storage=0)
-    return '\n'.join(f'{name}{{tp_rank="{rank}",pp_rank="0",moe_ep_rank="0",{label}="{value}"}} {values[key]}'
+    return '\n'.join(f'{name}{{tp_rank="{rank}",pp_rank="0",moe_ep_rank="{rank if ep == tp else 0}",{label}="{value}"}} {values[key]}'
                      for rank in range(tp) for (name, label, value), key in l1.METRICS.items())
 
 
 class MetricsTests(unittest.TestCase):
+    def test_ep2_ep4_rank_mapping_and_late_metrics(self):
+        for tp in (2, 4):
+            old = metrics(tp, ep=tp)
+            before = l1.parse_metrics(old, tp, tp)
+            updated = metrics(tp, 1.03, 2, 2176, 2048, ep=tp)
+            delayed_rank = f'tp_rank="{tp - 1}"'
+            partial = '\n'.join([line for line in updated.splitlines() if delayed_rank not in line]
+                                + [line for line in old.splitlines() if delayed_rank in line])
+            # Counters can arrive before the last rank's CUDA event is published.
+            late_time = updated.replace(f'moe_ep_rank="{tp - 1}",category="extend"}} 1.03',
+                                        f'moe_ep_rank="{tp - 1}",category="extend"}} 1')
+            sequence = iter([old, partial, late_time, updated, updated])
+            fetch = Mock(side_effect=lambda: next(sequence, updated))
+            after = l1.settle_metrics(fetch, tp, 1, before, 128, 2048,
+                                      stable_seconds=.001, poll=.002, ep=tp)
+            self.assertGreaterEqual(fetch.call_count, 5)
+            delta = l1.metric_delta(before, after, 128, 2048)
+            self.assertAlmostEqual(max(v['seconds'] * 1000 for v in delta.values()), 30)
+            for bad in (metrics(tp), updated.replace('moe_ep_rank="1"', 'moe_ep_rank="0"'),
+                        updated.replace('moe_ep_rank="0",', ''),
+                        updated.replace('pp_rank="0"', 'pp_rank="1"')):
+                with self.assertRaises(RuntimeError):
+                    l1.parse_metrics(bad, tp, tp)
+            with self.assertRaises(RuntimeError):
+                l1.parse_metrics(updated, tp)
+            with self.assertRaises(l1.PendingMetrics):
+                l1.parse_metrics('\n'.join(line for line in updated.splitlines()
+                                          if 'tp_rank="1"' not in line), tp, tp)
+
     def test_tp2_tp4_deltas(self):
         for tp in (2, 4):
             before = l1.parse_metrics(metrics(tp), tp)
@@ -57,14 +86,126 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(result, l1.parse_metrics(complete, 2))
 
     def test_recompute_extra_forward_reset_rejected(self):
-        before = l1.parse_metrics(metrics(2), 2)
-        for after in [metrics(2, 1.03, 2, 2240, 2048), metrics(2, 1.03, 3, 2176, 2048), metrics(2, .5, 2, 2176, 2048)]:
-            with self.assertRaises(RuntimeError):
-                l1.metric_delta(before, l1.parse_metrics(after, 2), 128, 2048)
+        for tp, ep in ((2, 1), (2, 2), (4, 1), (4, 4)):
+            before = l1.parse_metrics(metrics(tp, ep=ep), tp, ep)
+            for after in [metrics(tp, 1.03, 2, 2240, 2048, ep),
+                          metrics(tp, 1.03, 3, 2176, 2048, ep),
+                          metrics(tp, .5, 2, 2176, 2048, ep)]:
+                with self.subTest(tp=tp, ep=ep), self.assertRaises(RuntimeError):
+                    l1.metric_delta(before, l1.parse_metrics(after, tp, ep), 128, 2048)
 
     def test_missing_metrics_timeout_not_http_fallback(self):
         with self.assertRaises(TimeoutError):
             l1.settle_metrics(lambda: metrics(1), 2, .01, stable_seconds=.001, poll=.002)
+
+
+class CapacityTests(unittest.TestCase):
+    def preview(self, *argv):
+        output = io.StringIO()
+        with patch('sys.stdout', new=output):
+            self.assertEqual(l1.main(['--dry-run', *argv]), 0)
+        return json.loads(output.getvalue())
+
+    def test_defaults_and_single_forward_budget_for_long_input(self):
+        for argv, required, context, kv in (
+            ([], 8705, 16384, 32768),
+            (['--prefix-lengths', '16k', '--suffix-lengths', '128'], 16513, 18432, 32768),
+            (['--prefix-lengths', '32k', '--suffix-lengths', '512'], 33281, 34816, 34816),
+        ):
+            with self.subTest(argv=argv):
+                result = self.preview(*argv)
+                self.assertEqual((result['required_tokens'], result['context_length'], result['max_total_tokens']),
+                                 (required, context, kv))
+                command = result['command']
+                for flag in ('--context-length', '--chunked-prefill-size', '--max-prefill-tokens'):
+                    self.assertEqual(command[command.index(flag) + 1], str(context))
+                self.assertEqual(command[command.index('--max-total-tokens') + 1], str(kv))
+
+    def test_output_token_and_explicit_capacity_boundaries(self):
+        # The prompt fits at 2176, but the one generated token still needs room.
+        base = ['--prefix-lengths', '2048', '--suffix-lengths', '128']
+        for flag in ('--context-length', '--max-total-tokens'):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, '2177'):
+                self.preview(*base, flag, '2176')
+        explicit = self.preview(*base, '--context-length', '2177', '--max-total-tokens', '2177')
+        self.assertEqual(explicit['context_length'], 2177)
+        self.assertEqual(explicit['max_total_tokens'], 2177)
+        # Automatic round-up must not add a chunk when the requirement already aligns.
+        aligned = self.preview('--prefix-lengths', '16k', '--suffix-lengths', '2047')
+        self.assertEqual(aligned['context_length'], 18432)
+
+    def test_actual_pool_capacity_and_resolved_topology(self):
+        args = l1.parser().parse_args(['--run-id', 'check', '--tp', '2', '--ep', '2',
+                                       '--prefix-lengths', '32k', '--suffix-lengths', '512'])
+        required = l1.resolve_capacity(args)
+        job = l1.L1Job(args)
+        job.model = {'state_chunk_size': 64}
+        info = dict(tp_size=2, ep_size=2, pp_size=1, dp_size=1, moe_dp_size=1, attn_dp_size=1,
+                    dtype='bfloat16', kv_cache_dtype='bfloat16', context_length=34816,
+                    chunked_prefill_size=34816, max_prefill_tokens=34816, max_total_tokens=34816,
+                    enable_metrics=True, enable_metrics_for_all_schedulers=True, disable_cuda_graph=True,
+                    disable_radix_cache=False, enable_hierarchical_cache=False,
+                    mamba_radix_cache_strategy='extra_buffer', mamba_track_interval=256,
+                    max_running_requests=1, page_size=1, max_total_num_tokens=required)
+        with patch.object(job, 'phase'):
+            # Actual capacity may be smaller than requested, but must cover this matrix.
+            job.check_server(info)
+            self.assertEqual(job.state['capacity']['actual_max_total_tokens'], required)
+            self.assertEqual(job.state['parallelism'], dict(tp=2, ep=2, pp=1, dp=1))
+            for capacity in (required - 1, None, str(required), True):
+                with self.subTest(capacity=capacity), self.assertRaisesRegex(RuntimeError, 'KV token'):
+                    job.check_server(dict(info, max_total_num_tokens=capacity))
+            missing = dict(info)
+            del missing['max_total_num_tokens']
+            with self.assertRaisesRegex(RuntimeError, 'KV token'):
+                job.check_server(missing)
+            for key, value in [('ep_size', 1), ('moe_dp_size', 2), ('attn_dp_size', 2),
+                               ('chunked_prefill_size', 16384), ('max_prefill_tokens', 16384)]:
+                with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, key):
+                    job.check_server(dict(info, **{key: value}))
+
+    def test_local_wrapper_forwards_ep_and_capacity_to_inner_preview(self):
+        from scripts import run_l1_local as wrapper
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project, model, runtime = (root / name for name in ('project', 'model', 'runtime'))
+            project.mkdir()
+            model.mkdir()
+            (model / 'config.json').write_text('{}')
+            previews = []
+
+            def read_command(command, **kwargs):
+                if command[:3] == ['docker', 'image', 'inspect']:
+                    return json.dumps([dict(Id='sha256:test', RepoDigests=[], Created='test')])
+                if command[0] == 'nvidia-smi':
+                    return ('index, uuid, name, memory.used [MiB], memory.total [MiB], utilization.gpu [%]\n'
+                            '2, gpu-2, test, 0, 48000, 0\n3, gpu-3, test, 0, 48000, 0\n')
+                if command[0] == 'git':
+                    return 'test-commit\n' if 'rev-parse' in command else ''
+                raise AssertionError(command)
+
+            def docker_run(command, **kwargs):
+                inner = command[command.index('run_l1.sh') + 1:]
+                output = io.StringIO()
+                with patch('sys.stdout', new=output):
+                    self.assertEqual(l1.main(inner), 0)
+                previews.append(json.loads(output.getvalue()))
+                return SimpleNamespace(stdout=io.StringIO(output.getvalue()), wait=lambda **kw: 0)
+
+            argv = ['run_l1_local.py', '--runtime-dir', str(runtime), '--model-dir', str(model),
+                    '--run-id', 'forwarding', '--', '--ep', '2', '--prefix-lengths', '32k',
+                    '--suffix-lengths', '512', '--context-length', '36k', '--max-total-tokens', '40k',
+                    '--dry-run']
+            with patch.object(wrapper, 'PROJECT', project), patch.object(sys, 'argv', argv), \
+                 patch.object(wrapper.subprocess, 'check_output', side_effect=read_command), \
+                 patch.object(wrapper.subprocess, 'Popen', side_effect=docker_run), \
+                 patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(wrapper.main(), 0)
+            self.assertEqual(previews[0]['context_length'], 36864)
+            self.assertEqual(previews[0]['max_total_tokens'], 40960)
+            command = previews[0]['command']
+            self.assertEqual(command[command.index('--ep-size') + 1], '2')
+            self.assertEqual(command[command.index('--tp-size') + 1], '2')
 
 
 class LifecycleTests(unittest.TestCase):
@@ -129,9 +270,24 @@ class LifecycleTests(unittest.TestCase):
 
     def test_dry_run_no_files(self):
         with tempfile.TemporaryDirectory() as temp:
-            with patch('sys.stdout', new=io.StringIO()):
-                self.assertEqual(l1.main(['--dry-run', '--data-dir', temp]), 0)
+            with patch('sys.stdout', new=io.StringIO()), \
+                 patch.object(l1, 'dependencies', side_effect=AssertionError('dry-run loaded dependencies')), \
+                 patch.object(l1, 'resolve_model', side_effect=AssertionError('dry-run accessed model')), \
+                 patch.object(l1.subprocess, 'Popen', side_effect=AssertionError('dry-run started process')):
+                self.assertEqual(l1.main(['--dry-run', '--data-dir', temp, '--ep', '2',
+                                         '--prefix-lengths', '32k', '--suffix-lengths', '512']), 0)
             self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_ep_launch_and_invalid_topology(self):
+        output = io.StringIO()
+        with patch('sys.stdout', new=output):
+            self.assertEqual(l1.main(['--tp', '2', '--ep', '2', '--dry-run']), 0)
+        command = json.loads(output.getvalue())['command']
+        self.assertEqual(command[command.index('--ep-size') + 1], '2')
+        with self.assertRaisesRegex(ValueError, 'EP=TP'):
+            l1.main(['--tp', '2', '--ep', '4', '--dry-run'])
+        with self.assertRaisesRegex(ValueError, 'EP=TP'):
+            l1.main(['--tp', '4', '--ep', '2', '--dry-run'])
 
     def test_download_revision_pinned_and_reused(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -26,14 +26,36 @@ bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
   --prefix-lengths 2048 --suffix-lengths 128 --repeats 1 --run-id pilot-001
 ```
 
-默认 P=`2048 8192`、S=`128 512`、每组合 3 个正式样本，共 12 个。`--run-id` 默认 UTC 时间加随机后缀；已存在目录直接拒绝，失败也不覆盖。还支持 `--port`（默认 39183）、`--timeout`、`--ready-timeout`、`--metrics-timeout` 和 `--mem-fraction`。P 需为 256 的倍数，P+S+1 不超过 16384；就绪后进一步核对实际 page size 与混合模型状态网格。
+默认 P=`2048 8192`、S=`128 512`、每组合 3 个正式样本，共 12 个。`--run-id` 默认 UTC 时间加随机后缀；已存在目录直接拒绝，失败也不覆盖。还支持 `--port`（默认 39183）、`--timeout`、`--ready-timeout`、`--metrics-timeout` 和 `--mem-fraction`。P 需为 256 的倍数；就绪后进一步核对实际 page size 与混合模型状态网格。
+
+### EP 与服务长度配置
+
+`--ep` 默认 1，支持 EP=1 或 EP=TP：`--tp 2 --ep 2` 使用同两张 GPU；`--tp 4 --ep 4` 使用四张 GPU。当前不接受 TP=4/EP=2。PP、普通 DP、Attention DP、MoE DP 均为 1。EP 改变 MoE 专家的分布，不放宽缓存命中或实际计算量的检查；各 rank 的 EP 标签必须符合所选拓扑。MoE backend 沿用镜像的自动选择，实际选择保存在 `server-info.json`；后端不支持所选 EP 时会失败，不自动切换并混合实验结果。
+
+16K 是此前的小矩阵服务设置，不是模型原生上下文上限。现在可调整以下两个参数，仍服从模型的原生长度限制，不修改模型文件或 RoPE：
+
+| 参数 | 默认行为 |
+|---|---|
+| `--context-length` | 最大 P+S+1 向上对齐 2048，至少为 16384；同时设置 Prefill chunk 和 `max-prefill-tokens` |
+| `--max-total-tokens` | `max(32768, context_length)`；这是请求的 KV token 容量上限，启动后还需核验实际容量 |
+
+两个设置都必须容纳最大 P+S+1；启动后 `/server_info` 的实际 `max_total_num_tokens` 缺失或不足也会拒绝采样。默认小矩阵仍使用 16384/32768。例如 P=32768、S=512 需要 33281 tokens，默认服务上下文、chunk 和 KV 上限均为 34816。保持大 chunk 是为确保每请求一次 Prefill Forward；长输入的激活显存需求仍可能导致 OOM，脚本不会自动缩小 chunk、缩短输入或放宽计数检查。
+
+```bash
+# Vast 两卡 EP=2 最小用例；没有 --model-dir 时下载或复用固定版本缓存。
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
+  --data-dir /data --prefix-lengths 2048 --suffix-lengths 128 --repeats 1
+# 先只读预览长输入对应的容量与完整启动参数。
+bash run_l1.sh --model Qwen/Qwen3.5-122B-A10B-FP8 --tp 2 --ep 2 \
+  --prefix-lengths 32k --suffix-lengths 512 --repeats 1 --dry-run
+```
 
 入口检查依赖，只安装缺少的 `huggingface_hub` / `matplotlib`，使用 `--no-deps`。SGLang/Transformers 需由镜像提供；不自动替换运行时。`--no-plot` 可用于诊断，正式验收应保留默认绘图。
 
 ## 计时与有效性
 
-- 单请求、单并发，TP=2/4，PP=DP=1；FP8 权重按模型配置加载，计算与 KV 为 BF16。HiCache、推测解码和 CUDA Graph 关闭，保留原生混合模型 radix cache，`extra_buffer`，decode 状态追踪间隔 256。
-- 总上下文与 Prefill chunk 为 16384；`max-prefill-tokens=16384`，KV token 上限 32768，显存比例默认 0.8。每个请求生成恰好 1 token，不因 EOS 提前停止。
+- 单请求、单并发，TP=2/4，EP=1 或 EP=TP，PP=DP=1；FP8 权重按模型配置加载，计算与 KV 为 BF16。HiCache、推测解码和 CUDA Graph 关闭，保留原生混合模型 radix cache，`extra_buffer`，decode 状态追踪间隔 256。
+- 总上下文、Prefill chunk 和预算采用上面的服务长度设置；默认小矩阵为 16384，KV token 上限 32768，显存比例默认 0.8。每个请求生成恰好 1 token，不因 EOS 提前停止。
 - 每组合先跑 Cold 正确性对照和一次 L1 预热。每个 L1 样本清缓存，先请求 P，再请求 P+S。前缀准备、指标等待、Cold 和预热均不进入正式统计。
 - 响应必须满足 request ID 对应、命中恰为 P、GPU device 命中 P、host/storage 命中 0、无回撤、输出 token 与 Cold 一致。预填充状态 checkpoint 的网格取实际 page size 与模型 state chunk 的最小公倍数；响应命中与真实计算计数还需同时通过，不能只依赖长度对齐。
 - 启用原生 `SGLANG_ENABLE_METRICS_DEVICE_TIMER=1` 与 `--enable-metrics-for-all-schedulers`。先用 bootstrap 请求初始化懒创建指标，再等待所有 rank 发布完整稳定快照。准备和测量的每个请求前后分别读 `/metrics`。
@@ -49,11 +71,11 @@ bash run_l1.sh --model-dir /models/Qwen3.5-35B-A3B-FP8 \
 
 | 文件 | 内容 |
 |---|---|
-| `run.json` | 状态、失败阶段、有效样本数、清理结果 |
+| `run.json` | 状态、失败阶段、有效样本数、清理结果；服务就绪后保存 TP/EP 与请求/实际容量 |
 | `runtime.json` / `launch.json` / `server-info.json` | 实际运行时版本、GPU、命令、解析后服务参数 |
 | `model.json` / `config.json` / `inputs.json` | 模型 revision 与结构清单、任务参数、精确输入 IDs |
 | `responses.jsonl` | 所有控制、生成和原始 Prometheus 响应，含阶段与时间 |
-| `rank-metrics.jsonl` / `rank-metrics.csv` | 每请求所有 rank 的计数与时间原值/差值 |
+| `rank-metrics.jsonl` / `rank-metrics.csv` | 每请求所有 rank 的计数与时间原值/差值；CSV 增加已验证的 `moe_ep_rank`，原始标签保存在 `responses.jsonl` |
 | `samples.csv` / `summary.csv` / `timing.png` | 逐样本、Median/P95（线性插值）、GPU/HTTP 图 |
 | `server.log` / `error.txt` / `code/` | 服务日志、失败 traceback、执行代码快照 |
 
@@ -70,6 +92,9 @@ python3 scripts/run_l1_local.py --run-id local-matrix-001
 # 默认物理 GPU 2、3；最小用例：
 python3 scripts/run_l1_local.py --run-id local-pilot-001 -- \
   --prefix-lengths 2048 --suffix-lengths 128 --repeats 1
+# 新参数通过 -- 透传；默认仍选择物理 GPU 2、3。
+python3 scripts/run_l1_local.py --run-id local-ep2-long-001 -- \
+  --ep 2 --prefix-lengths 32k --suffix-lengths 512 --repeats 1
 ```
 
 默认运行根目录 `/tmp/hicache-l1-runtime`；其中 `data/` 复用编译/模型缓存，`tasks/<run-id>/project/` 是每轮代码快照。可用 `--runtime-dir /state/partition/hdwang/hicache-l1-runtime` 指定更持久的本地磁盘。`/tmp` 可能随主机清理或重启丢失，包装脚本在容器退出后自动将结果归档回 worktree 的 `results/native-l1/<run-id>/`。原始结果同时留在运行目录，容器删除不删除 bind mount。
@@ -136,4 +161,4 @@ python3 run_experiment.py self-test
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖 TP=2/4 指标、缺 rank、异步发布、前缀重算、重复 Forward、计数回退、模型缺片、启动失败、信号清理与目录防覆盖，并运行原有回归。CPU 测试不能替代真实 GPU 测量。
+测试覆盖 TP=2/4、EP=1/TP 的标签与延迟指标、缺 rank、前缀重算、重复 Forward、计数回退、服务长度/实际 KV 容量边界、包装脚本参数透传、只读预览、模型缺片、启动失败、信号清理与目录防覆盖，并运行原有回归。CPU 测试不能替代真实 GPU 测量。

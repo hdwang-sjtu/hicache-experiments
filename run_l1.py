@@ -28,7 +28,8 @@ from prepare_runtime import cache_lock, model_inventory, prepare_model, write_js
 from run_all import ensure_port_free, named, TaskInterrupted
 
 PROJECT = Path(__file__).resolve().parent
-CONTEXT = 16384
+DEFAULT_CONTEXT = 16384
+CONTEXT_ALIGNMENT = 2048
 CACHE_ENV = {'HF_HOME': 'huggingface', 'XDG_CACHE_HOME': 'xdg', 'MPLCONFIGDIR': 'matplotlib',
              'TRITON_CACHE_DIR': 'triton', 'TORCH_EXTENSIONS_DIR': 'torch-extensions',
              'TORCHINDUCTOR_CACHE_DIR': 'torchinductor', 'FLASHINFER_WORKSPACE_BASE': 'flashinfer',
@@ -51,8 +52,10 @@ class PendingMetrics(RuntimeError):
     pass
 
 
-def parse_metrics(text, tp):
+def parse_metrics(text, tp, ep=1):
     """严格解析所有 rank；绝不把缺失指标当零。"""
+    if ep not in (1, tp):
+        raise ValueError('本入口仅支持 EP=1 或 EP=TP')
     result = {rank: {} for rank in range(tp)}
     for line in text.splitlines():
         match = re.fullmatch(r'([\w:]+)\{(.*)\}\s+(\S+)(?:\s+\S+)?', line)
@@ -63,11 +66,13 @@ def parse_metrics(text, tp):
                 if name == match[1] and labels.get(label) == value]
         if not keys:
             continue
-        if labels.get('pp_rank') != '0' or any(labels.get(k, '0') != '0' for k in ('dp_rank', 'moe_ep_rank')):
-            raise RuntimeError(f'非 TP=PP/DP=1 指标：{labels}')
         rank = int(labels.get('tp_rank', '-1'))
         if rank not in result:
             raise RuntimeError(f'意外 TP rank {rank}')
+        expected_ep_rank = rank if ep == tp else 0
+        if (labels.get('pp_rank') != '0' or labels.get('dp_rank', '0') != '0'
+                or labels.get('moe_ep_rank') != str(expected_ep_rank)):
+            raise RuntimeError(f'PP/DP 或 EP rank 与 TP={tp}/EP={ep} 不符：{labels}')
         key, value = keys[0], float(match[3])
         if key in result[rank] or not math.isfinite(value) or value < 0:
             raise RuntimeError(f'重复或非法指标 rank={rank} {key}={value}')
@@ -103,7 +108,7 @@ def metric_delta(before, after, compute, cached):
 
 
 def settle_metrics(fetch, tp, timeout, before=None, compute=None, cached=None,
-                   stable_seconds=.4, poll=.05):
+                   stable_seconds=.4, poll=.05, ep=1):
     """先等待所有计数/事件发布，再要求完整快照稳定；不发送额外推理刷新指标。"""
     deadline = time.monotonic() + timeout
     previous = None
@@ -111,7 +116,7 @@ def settle_metrics(fetch, tp, timeout, before=None, compute=None, cached=None,
     reason = '尚无指标'
     while True:
         try:
-            snapshot = parse_metrics(fetch(), tp)
+            snapshot = parse_metrics(fetch(), tp, ep)
             if before is not None:
                 metric_delta(before, snapshot, compute, cached)
             now = time.monotonic()
@@ -219,14 +224,31 @@ def resolve_model(args):
     return dict(result, repo=args.model, revision=revision, source='huggingface', reused=prepared['reused'])
 
 
+def resolve_capacity(args):
+    """为最大 P+S 及单 token 输出留空间；小矩阵保留既有默认值。"""
+    required = max(args.prefix_lengths) + max(args.suffix_lengths) + 1
+    if args.context_length is None:
+        args.context_length = max(DEFAULT_CONTEXT,
+                                  ((required + CONTEXT_ALIGNMENT - 1) // CONTEXT_ALIGNMENT)
+                                  * CONTEXT_ALIGNMENT)
+    if args.max_total_tokens is None:
+        args.max_total_tokens = max(32768, args.context_length)
+    if args.context_length < required:
+        raise ValueError(f'P+S+1={required} 超过 --context-length={args.context_length}')
+    if args.max_total_tokens < required:
+        raise ValueError(f'P+S+1={required} 超过 --max-total-tokens={args.max_total_tokens}')
+    return required
+
+
 def server_command(args, model, identity):
     return [sys.executable, '-I', '-m', 'sglang.launch_server',
             '--model-path', str(model), '--served-model-name', identity,
             '--host', '127.0.0.1', '--port', str(args.port), '--tp-size', str(args.tp),
+            '--ep-size', str(args.ep),
             '--pp-size', '1', '--dp-size', '1', '--dtype', 'bfloat16', '--kv-cache-dtype', 'bfloat16',
-            '--context-length', str(CONTEXT), '--chunked-prefill-size', str(CONTEXT),
-            '--max-prefill-tokens', str(CONTEXT), '--max-running-requests', '1',
-            '--max-total-tokens', '32768', '--mem-fraction-static', str(args.mem_fraction),
+            '--context-length', str(args.context_length), '--chunked-prefill-size', str(args.context_length),
+            '--max-prefill-tokens', str(args.context_length), '--max-running-requests', '1',
+            '--max-total-tokens', str(args.max_total_tokens), '--mem-fraction-static', str(args.mem_fraction),
             '--disable-cuda-graph', '--enable-metrics', '--enable-metrics-for-all-schedulers',
             '--return-output-ids', '--random-seed', '0',
             '--mamba-radix-cache-strategy', 'extra_buffer', '--mamba-track-interval', '256',
@@ -322,8 +344,12 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             time.sleep(.5)
 
     def check_server(self, info):
-        expected = dict(tp_size=self.args.tp, pp_size=1, dp_size=1, dtype='bfloat16',
-                        kv_cache_dtype='bfloat16', context_length=CONTEXT, chunked_prefill_size=CONTEXT,
+        expected = dict(tp_size=self.args.tp, ep_size=self.args.ep, pp_size=1, dp_size=1,
+                        moe_dp_size=1, attn_dp_size=1, dtype='bfloat16',
+                        kv_cache_dtype='bfloat16', context_length=self.args.context_length,
+                        chunked_prefill_size=self.args.context_length,
+                        max_prefill_tokens=self.args.context_length,
+                        max_total_tokens=self.args.max_total_tokens,
                         enable_metrics=True, enable_metrics_for_all_schedulers=True,
                         disable_cuda_graph=True, disable_radix_cache=False, enable_hierarchical_cache=False,
                         mamba_radix_cache_strategy='extra_buffer', mamba_track_interval=256,
@@ -335,16 +361,24 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             raise RuntimeError('不支持推测解码或 DP attention')
         if info.get('enable_prefill_cuda_graph'):
             raise RuntimeError('Prefill CUDA Graph 必须关闭')
+        required = max(self.args.prefix_lengths) + max(self.args.suffix_lengths) + 1
+        capacity = info.get('max_total_num_tokens')
+        if type(capacity) is not int or capacity < required:
+            raise RuntimeError(f'实际 KV token 容量不足或未知：需要 {required}，实际 {capacity}')
         grid = math.lcm(int(info['page_size']), self.model['state_chunk_size'])
         if any(p % grid for p in self.args.prefix_lengths):
             raise RuntimeError(f'P 未对齐原生混合缓存 checkpoint grid={grid}')
         self.state['checkpoint'] = dict(page_size=info['page_size'], state_chunk_size=self.model['state_chunk_size'],
                                         prefill_grid=grid, decode_track_interval=info['mamba_track_interval'])
+        self.state['parallelism'] = dict(tp=self.args.tp, ep=self.args.ep, pp=1, dp=1)
+        self.state['capacity'] = dict(required_tokens=required, context_length=self.args.context_length,
+                                      requested_max_total_tokens=self.args.max_total_tokens,
+                                      actual_max_total_tokens=capacity)
         self.phase('server_ready')
 
     def metrics(self, stage, before=None, compute=None, cached=None):
         return settle_metrics(lambda: self.client.request('/metrics', stage=stage, parse_json=False)[0],
-                              self.args.tp, self.args.metrics_timeout, before, compute, cached)
+                              self.args.tp, self.args.metrics_timeout, before, compute, cached, ep=self.args.ep)
 
     def request(self, ids, cached, stage):
         before = self.metrics(stage + ':before')
@@ -357,6 +391,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
         self.rank_log.flush()
         for rank, delta in deltas.items():
             self.rank_writer.writerow(dict(stage=stage, request_id=rid, tp_rank=rank,
+                                           moe_ep_rank=rank if self.args.ep == self.args.tp else 0,
                                            forward_ms=delta['seconds'] * 1000, **delta))
         self.rank_csv.flush()
         validate_response(response, len(ids), cached, rid)
@@ -452,7 +487,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
                 ax.boxplot(groups, tick_labels=[f'P={p}\nS={s}' for p, s in wanted])
                 ax.set_ylabel(label)
                 ax.grid(axis='y', alpha=.2)
-            fig.suptitle(f'{self.args.model} TP={self.args.tp} — L1 only')
+            fig.suptitle(f'{self.args.model} TP={self.args.tp} EP={self.args.ep} — L1 only')
             fig.tight_layout()
             fig.savefig(self.root / 'timing.png', dpi=160)
             plt.close(fig)
@@ -495,7 +530,7 @@ print(json.dumps(dict(sglang=sglang.__version__,module=sglang.__file__,torch=tor
             with (self.root / 'server.log').open('w') as log, (self.root / 'responses.jsonl').open('w', buffering=1) as events, (self.root / 'rank-metrics.jsonl').open('w', buffering=1) as rank_log, (self.root / 'rank-metrics.csv').open('w', buffering=1) as rank_csv:
                 self.rank_log = rank_log
                 self.rank_csv = rank_csv
-                self.rank_writer = csv.DictWriter(rank_csv, fieldnames=['stage', 'request_id', 'tp_rank', 'forward_ms', *METRICS.values()])
+                self.rank_writer = csv.DictWriter(rank_csv, fieldnames=['stage', 'request_id', 'tp_rank', 'moe_ep_rank', 'forward_ms', *METRICS.values()])
                 self.rank_writer.writeheader()
                 self.client = driver.Client(self.url, self.args.timeout, events)
                 # Keep readiness calls short; generation timeout is restored after readiness.
@@ -538,6 +573,8 @@ def parser():
     p.add_argument('--model-dir', type=Path)
     p.add_argument('--revision', help='HF commit/tag；首次解析后固定缓存 revision')
     p.add_argument('--tp', type=int, choices=(2, 4), default=2)
+    p.add_argument('--ep', type=int, choices=(1, 2, 4), default=1,
+                   help='MoE expert parallelism；仅支持 1 或与 TP 相同，复用 TP 的 GPU')
     p.add_argument('--data-dir', type=Path, default=Path('/data'))
     p.add_argument('--prefix-lengths', nargs='+', type=driver.positive_length, default=[2048, 8192])
     p.add_argument('--suffix-lengths', nargs='+', type=driver.positive_length, default=[128, 512])
@@ -545,6 +582,10 @@ def parser():
     p.add_argument('--run-id')
     p.add_argument('--port', type=int, default=39183)
     p.add_argument('--mem-fraction', type=float, default=.8)
+    p.add_argument('--context-length', type=driver.positive_length,
+                   help='默认按最大 P+S+1 向上对齐 2048，至少 16384；同时设置 Prefill chunk/budget')
+    p.add_argument('--max-total-tokens', type=driver.positive_length,
+                   help='KV token 容量上限；默认 max(32768, context-length)，必须容纳最大 P+S+1')
     p.add_argument('--ready-timeout', type=float, default=1200)
     p.add_argument('--timeout', type=float, default=180)
     p.add_argument('--metrics-timeout', type=float, default=30)
@@ -559,6 +600,8 @@ def main(argv=None):
     if args.model_dir:
         args.model_dir = args.model_dir.expanduser().resolve()
     args.run_id = named(args.run_id or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8])
+    if args.ep not in (1, args.tp):
+        raise ValueError('本入口仅支持 EP=1 或 EP=TP')
     if (args.repeats < 1 or not 0 < args.port < 65536 or not .1 <= args.mem_fraction <= .95
             or min(args.timeout, args.ready_timeout, args.metrics_timeout) <= 0):
         raise ValueError('重复次数、端口、显存比例或超时参数无效')
@@ -566,11 +609,12 @@ def main(argv=None):
         raise ValueError('P/S 长度不可重复')
     if any(p % 256 for p in args.prefix_lengths):
         raise ValueError('P 必须为 256 的整数倍，确保混合模型 checkpoint 对齐')
-    if max(args.prefix_lengths) + max(args.suffix_lengths) + 1 > CONTEXT:
-        raise ValueError('P+S+1 超过 16384 上下文')
+    required = resolve_capacity(args)
     if args.dry_run:
         print(json.dumps(dict(model_source=str(args.model_dir) if args.model_dir else 'HF download/cache',
                               output=str(args.data_dir / 'results' / args.run_id),
+                              required_tokens=required, context_length=args.context_length,
+                              max_total_tokens=args.max_total_tokens,
                               command=server_command(args, args.model_dir or '<resolved-model>', '<unique-service-id>'),
                               samples=len(args.prefix_lengths)*len(args.suffix_lengths)*args.repeats), indent=2))
         return 0
