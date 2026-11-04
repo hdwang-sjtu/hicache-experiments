@@ -2,6 +2,9 @@
 
 比较相同输入 P+S 的 Cold、GPU L1 命中和 CPU L2 恢复性能。P 是历史 Prefix，S 是新增 Suffix；`1K=1024 tokens`。
 
+Qwen3.5 混合注意力实验使用独立的 `run_hybrid_job.py` / `run_hybrid.py` 入口；已在本地 Qwen3.5-35B-A3B-FP8 上完成 Cold/L1/L2 验收。
+一键 Docker 命令、KV 与线性状态的检查规则及当前单卡边界见 [混合缓存实验](docs/hybrid.md)。
+
 可通过总控运行完整任务，也可分别使用三个下层入口：
 
 | 入口 | 职责 | 在哪里运行 |

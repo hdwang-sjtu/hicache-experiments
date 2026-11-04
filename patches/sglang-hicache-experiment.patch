@@ -1,5 +1,5 @@
 diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
-index c79a33346a8539639ada6c407d7a371aea7d4a2e..46f552ad14093bd3cfa761c9c6ffd00a16213327 100644
+index c79a33346a8539639ada6c407d7a371aea7d4a2e..ce0280430bae261b48f43c8555b15448103d496f 100644
 --- a/python/sglang/srt/arg_groups/fields/memory.py
 +++ b/python/sglang/srt/arg_groups/fields/memory.py
 @@ -96,6 +96,10 @@ class Memory(msgspec.Struct):
@@ -8,7 +8,7 @@ index c79a33346a8539639ada6c407d7a371aea7d4a2e..46f552ad14093bd3cfa761c9c6ffd00a
      enable_hierarchical_cache: A[bool, "Enable hierarchical cache"] = False
 +    enable_hicache_experiment: A[
 +        bool,
-+        "Enable local-only HiCache inspection/demotion experiments (FULL KV, TP/PP/DP=1).",
++        "Enable local-only HiCache inspection/demotion experiments (FULL or FULL+MAMBA, TP/PP/DP=1).",
 +    ] = False
      hicache_host_memory_mode: A[
          str,
@@ -85,7 +85,7 @@ index e32fc011409086dc7e5b03b6e80a19900fb4df41..17a578fd5873c32c1ce76c526659b4d7
      corpus_id: Optional[str] = None
      file_path: Optional[str] = None
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 79efa0bacc63b49c08540af6bcc644576e1b12a0..aa136adf57b3aa2a1db4c8dbfb13cb42dde82211 100644
+index 79efa0bacc63b49c08540af6bcc644576e1b12a0..797704c4baf4123ce54e028e2f1d681e4a3a2330 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
 @@ -150,6 +150,8 @@ from sglang.srt.managers.io_struct import (
@@ -128,7 +128,7 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..aa136adf57b3aa2a1db4c8dbfb13cb42
 +        ):
 +            return HiCacheExperimentReqOutput(
 +                success=False,
-+                message="仅支持无推测解码/会话缓存的 FULL KV 单卡 HiCache 实验",
++                message="仅支持无推测解码/会话缓存的 FULL/FULL+MAMBA 单卡 HiCache 实验",
 +            )
 +        # 包含 overlap 结果队列和 HiCache D2H/H2D；忙时返回，由 Driver 在计时外轮询。
 +        if not self.is_fully_idle():
@@ -183,24 +183,26 @@ index f62afbae8ed6023cdb161649af1eb70120437731..fefde68ec5ffea23a0c26f6055b1707f
          """Clear the hierarchical cache storage."""
          self.auto_create_handle_loop()
 diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
-index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c49687d78806 100644
+index d1399f088dc0c8236497fb8c956a3b5a89e9865d..89c7b49b2b26c416534fb98553510d617dc8e383 100644
 --- a/python/sglang/srt/mem_cache/unified_radix_cache.py
 +++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
-@@ -856,6 +856,141 @@ class UnifiedRadixCache(BasePrefixCache):
+@@ -856,6 +856,173 @@ class UnifiedRadixCache(BasePrefixCache):
          self._free_values(result.device_frees, result.host_frees)
          self._accumulate_tracker(tracker, result.tracker)
  
 +    def experiment_control(self, prefix_ids: list[int], *, action: str) -> dict:
 +        """Scheduler 空闲后调用：检查目标 P，或保留 CPU 副本定向逐出 GPU。
 +
-+        首版只允许单条 FULL-KV 实验分支，避免共享分支和混合组件的隐式逐出。
++        只允许单条 FULL 或 FULL+MAMBA 分支；混合模型必须在 P 处有完整状态。
 +        除了复用正常 match 的边界拆分，所有检查都先于释放；绝不直接释放 Tensor。
 +        """
 +        cc = self.cache_controller
 +        if (
 +            self.disable
 +            or not isinstance(self.tree_core, UnifiedTreeCore)
-+            or self.tree_components != (ComponentType.FULL,)
++            or set(self.tree_components) not in (
++                {ComponentType.FULL}, {ComponentType.FULL, ComponentType.MAMBA}
++            )
 +            or self.sidecar_pool_specs
 +            or self.session.slots
 +            or self.linker is not None
@@ -210,7 +212,7 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c496
 +            or self.enable_storage
 +        ):
 +            raise ValueError(
-+                "仅支持 Python TreeCore、无 sidecar/L3 的 FULL-KV write_through 缓存"
++                "仅支持 Python TreeCore、无 sidecar/L3 的 FULL 或 FULL+MAMBA write_through 缓存"
 +            )
 +        if (
 +            self.ongoing_write_through
@@ -231,12 +233,16 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c496
 +
 +        # 显式建立零值，保证第一次 H2D 之前的 /metrics 也有可读取的基准。
 +        metrics = self.metrics_collector
++        hybrid = ComponentType.MAMBA in self.tree_components
++        mamba_pool = self.host_pool_group.get_pool(PoolName.MAMBA) if hybrid else None
 +        if metrics is not None:
 +            metrics.load_back_num_bytes.labels(**metrics.labels)
 +            metrics.load_back_num_tokens.labels(
 +                **metrics.labels, pool=PoolName.KV.value
 +            )
 +            metrics.load_back_duration_seconds.labels(**metrics.labels)
++            if hybrid:
++                metrics.load_back_num_tokens.labels(**metrics.labels, pool=PoolName.MAMBA.value)
 +
 +        def inspect():
 +            # 标准 match 会在 P 处拆分节点，并保留正常的 LRU/引用和备份信息。
@@ -275,6 +281,20 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c496
 +                kv_bytes_per_token=int(cc.mem_pool_host.size_per_token),
 +                demoted_tokens=0,
 +            )
++            if hybrid:
++                endpoint = path[0] if path else self.tree_core.root_node
++                data = endpoint.component_data[ComponentType.MAMBA]
++                # A match at an earlier checkpoint must never masquerade as P.
++                exact = match.device_prefix_len + match.host_hit_length == len(prefix_ids)
++                state.update(
++                    cache_components=["full", "mamba"],
++                    mamba_device_states=int(data.value is not None) if exact else 0,
++                    mamba_host_states=int(data.host_value is not None) if exact else 0,
++                    mamba_state_bytes=int(mamba_pool.size_per_token),
++                    mamba_device_free=self.req_to_token_pool.mamba_allocator.available_size(),
++                    mamba_host_free=mamba_pool.available_size(),
++                )
++                state["backup_complete"] = state["backup_complete"] and exact and data.host_value is not None
 +            return state, path
 +
 +        before, path = inspect()
@@ -305,8 +325,14 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c496
 +                raise ValueError("目标分支仍有引用或异步操作，拒绝逐出")
 +            if data.host_value is None or len(data.host_value) != len(node.key):
 +                raise ValueError("目标分支或其后缀没有完整 CPU 副本")
++            if hybrid:
++                state_data = node.component_data[ComponentType.MAMBA]
++                if state_data.lock_ref or state_data.host_lock_ref or state_data.session_ref:
++                    raise ValueError("线性注意力状态仍有引用，拒绝逐出")
++                if state_data.value is not None and state_data.host_value is None:
++                    raise ValueError("线性注意力状态没有完整 CPU 副本")
 +
-+        tracker = {ComponentType.FULL: 0}
++        tracker = {ct: 0 for ct in self.tree_components}
 +        started = time.perf_counter()
 +        for node in order:
 +            if not node.evicted:  # 重复 demote 不重复释放槽位。
@@ -323,16 +349,22 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..4bb54914a4b5960781ce68223825c496
 +        ):
 +            raise RuntimeError("Demote 后状态校验失败，请停止该次实验并检查缓存")
 +        after["demoted_tokens"] = tracker[ComponentType.FULL]
++        if hybrid:
++            if (after["mamba_device_states"] != 0 or after["mamba_host_states"] != 1
++                    or after["mamba_host_free"] != before["mamba_host_free"]
++                    or after["mamba_device_free"] - before["mamba_device_free"] != tracker[ComponentType.MAMBA]):
++                raise RuntimeError("Demote 后线性注意力状态校验失败")
++            after["demoted_mamba_states"] = tracker[ComponentType.MAMBA]
 +        return after
 +
      def _drop_subtree_no_host(
          self, node_id: NodeId, tracker: dict[ComponentType, int]
      ) -> bool:
 diff --git a/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py b/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
-index 203dbe3ac9df5db5dd3aa518623bda95ab852be2..d306ef158a2a30b8ea609eb7bcc854589a65e793 100644
+index 203dbe3ac9df5db5dd3aa518623bda95ab852be2..c19559b9517c8bc07148b3edc863920557b1678f 100644
 --- a/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
 +++ b/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
-@@ -12035,5 +12035,129 @@ class TestStreamingSessionLockLifecycle(CustomTestCase):
+@@ -12035,5 +12035,185 @@ class TestStreamingSessionLockLifecycle(CustomTestCase):
          cache.sanity_check()
  
  
@@ -458,6 +490,62 @@ index 203dbe3ac9df5db5dd3aa518623bda95ab852be2..d306ef158a2a30b8ea609eb7bcc85458
 +        with self.assertRaisesRegex(ValueError, "额外共享分支"):
 +            cache.experiment_control(tokens[:8], action="demote")
 +        self.assertEqual(allocator.available_size(), available)
++
++
++@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")
++class TestHybridHiCacheExperiment(CustomTestCase):
++    @staticmethod
++    def fixture():
++        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
++        cache, allocator, pool = build_fixture(CacheConfig(
++            kv_size=64, num_layers=2, full_attention_layer_ids=(1,),
++            components=(ComponentType.FULL, ComponentType.MAMBA),
++        ), tree_core_backend="python")
++        tokens = list(range(1, 13))
++        cache.insert(InsertParams(key=RadixKey(array("q", tokens)),
++                                  value=allocator.alloc(12), mamba_value=pool.mamba_allocator.alloc(1)))
++        node = next(iter(cache.tree_core.root_node.children.values()))
++        cache.tree_core.commit_backup(node.id, torch.arange(12, dtype=torch.int64), {
++            ComponentType.MAMBA: [PoolTransfer(name=PoolName.MAMBA, host_indices=torch.tensor([0]))]
++        })
++        host = SimpleNamespace(size=128, size_per_token=16, available_size=lambda:116)
++        mamba = SimpleNamespace(size=16, size_per_token=1024, available_size=lambda:15)
++        cache.cache_controller = SimpleNamespace(write_policy="write_through",
++            has_inflight_device_transfers=lambda:False, mem_pool_host=host)
++        cache.host_pool_group = SimpleNamespace(get_pool=lambda name:mamba)
++        cache.host_memory_mode = "cache"
++        cache.tree_core.set_hicache_enabled()
++        return cache, allocator, pool, tokens, node
++
++    def test_demote_preserves_state_and_releases_both_allocators(self):
++        cache, allocator, pool, tokens, node = self.fixture()
++        before = cache.experiment_control(tokens, action="inspect")
++        self.assertTrue(before['backup_complete'])
++        after = cache.experiment_control(tokens, action="demote")
++        self.assertEqual((after['device_tokens'],after['host_hit_tokens']), (0,12))
++        self.assertEqual((after['mamba_device_states'],after['mamba_host_states']), (0,1))
++        self.assertEqual(after['mamba_device_free']-before['mamba_device_free'], 1)
++        again=cache.experiment_control(tokens, action="demote")
++        self.assertEqual(again['demoted_mamba_states'],0)
++
++    def test_missing_or_locked_state_is_rejected_before_free(self):
++        for missing in (True,False):
++            cache, allocator, pool, tokens, node = self.fixture()
++            data=node.component_data[ComponentType.MAMBA]
++            if missing: data.host_value=None
++            else: data.lock_ref=1
++            available=allocator.available_size()
++            with self.assertRaises(ValueError): cache.experiment_control(tokens, action="demote")
++            self.assertEqual(allocator.available_size(),available)
++            self.assertIsNotNone(data.value)
++
++    def test_prefix_without_checkpoint_is_not_accepted(self):
++        cache, allocator, pool, tokens, node = self.fixture()
++        state=cache.experiment_control(tokens[:8],action="inspect")
++        self.assertFalse(state['backup_complete'])
++        available=allocator.available_size()
++        with self.assertRaises(ValueError): cache.experiment_control(tokens[:8],action="demote")
++        self.assertEqual(allocator.available_size(),available)
 +
 +
  if __name__ == "__main__":
