@@ -1,11 +1,11 @@
 diff --git a/python/sglang/srt/arg_groups/fields/memory.py b/python/sglang/srt/arg_groups/fields/memory.py
-index c79a33346a8539639ada6c407d7a371aea7d4a2e..afeeb0f8117fdc568bd3a8c4d7d5928e1a9dcf83 100644
+index 33c6c10ec194dbcdbeecc226891e690f05ace010..4e2d6aea0fa6c5058d49d3641c2c3e9c34839885 100644
 --- a/python/sglang/srt/arg_groups/fields/memory.py
 +++ b/python/sglang/srt/arg_groups/fields/memory.py
-@@ -96,6 +96,10 @@ class Memory(msgspec.Struct):
-     # Hierarchical cache
-     # -------------------------------------------------------------------------
-     enable_hierarchical_cache: A[bool, "Enable hierarchical cache"] = False
+@@ -99,6 +99,10 @@ class Memory(msgspec.Struct):
+         bool,
+         Arg(help="Enable hierarchical cache", aliases=["--enable-hicache"]),
+     ] = False
 +    enable_hicache_experiment: A[
 +        bool,
 +        "Enable local-only cache inspection (GPU FULL/FULL+SWA, or HiCache FULL/FULL+MAMBA); HiCache demotion requires CPU backups.",
@@ -14,10 +14,10 @@ index c79a33346a8539639ada6c407d7a371aea7d4a2e..afeeb0f8117fdc568bd3a8c4d7d5928e
          str,
          Arg(
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 7165a5ca8c3cceea29b66862bf27f3a2a97c9fae..292b38f5b08567c28eeceb752be9cbb6b75c3036 100644
+index 899a40f632e46bd588e1ba51cb5588a8eeef1a98..e1e13455965b56d2f7530c5989f6bb30bbdf0cef 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
-@@ -512,6 +512,7 @@ from sglang.srt.runtime_context import (
+@@ -528,6 +528,7 @@ from sglang.srt.runtime_context import (
      get_disagg,
      get_exec,
      get_lora,
@@ -25,7 +25,7 @@ index 7165a5ca8c3cceea29b66862bf27f3a2a97c9fae..292b38f5b08567c28eeceb752be9cbb6
      get_model,
      get_observability,
      get_parallel,
-@@ -1024,6 +1025,35 @@ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
+@@ -1040,6 +1041,35 @@ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
      )
  
  
@@ -61,226 +61,46 @@ index 7165a5ca8c3cceea29b66862bf27f3a2a97c9fae..292b38f5b08567c28eeceb752be9cbb6
  @app.post("/add_external_corpus")
  @auth_level(AuthLevel.ADMIN_OPTIONAL)
  async def add_external_corpus(request: Request):
-diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend.py b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
-index 32e34d2ae0c4f4bc50ae3a4e54bdc1f574f47d99..377fab2436d0f2c5113119cd31069f842150e2fc 100644
---- a/python/sglang/srt/layers/attention/deepseek_v4_backend.py
-+++ b/python/sglang/srt/layers/attention/deepseek_v4_backend.py
-@@ -4,6 +4,7 @@ import enum
- import functools
- import logging
- from dataclasses import dataclass, field
-+from importlib import import_module
- from typing import (
-     TYPE_CHECKING,
-     Dict,
-@@ -184,12 +185,47 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
-     return F.pad(x, pad=(0, target_size - curr_size), mode="constant", value=-1)
- 
- 
-+@functools.lru_cache(maxsize=1)
-+def _load_flashmla():
-+    """Select one FlashMLA API for metadata and both V4 attention paths."""
-+    try:
-+        flash_mla = import_module("sgl_kernel.flash_mla")
-+    except ModuleNotFoundError as exc:
-+        if exc.name not in ("sgl_kernel", "sgl_kernel.flash_mla"):
-+            raise
-+    else:
-+        # The old Python module defers extension-load errors to this call.
-+        flash_mla.get_mla_metadata()
-+        logger.info("DeepSeek V4 FlashMLA: %s (bundled legacy kernels)", flash_mla.__name__)
-+        return (
-+            flash_mla.get_mla_metadata,
-+            flash_mla.flash_mla_with_kvcache,
-+            flash_mla.flash_mla_sparse_fwd,
-+        )
-+
-+    try:
-+        flash_mla = import_module("flash_mla.flash_mla_interface")
-+        ops = flash_mla.get_ops(use_legacy=True)
-+        if not callable(ops.sparse_decode_fwd) or not callable(ops.sparse_prefill_fwd):
-+            raise ImportError("legacy sparse FlashMLA ops are unavailable")
-+        decode = functools.partial(flash_mla.flash_mla_with_kvcache, use_legacy=True)
-+        prefill = functools.partial(
-+            flash_mla.flash_mla_sparse_fwd, use_legacy=True, return_log2_lse=True
-+        )
-+    except (ImportError, OSError, AttributeError, RuntimeError) as exc:
-+        raise ImportError(
-+            "DeepSeek V4 requires a FlashMLA extension with legacy sparse kernels. "
-+            "Install a compatible SGLang runtime."
-+        ) from exc
-+    logger.info("DeepSeek V4 FlashMLA: %s (use_legacy=True)", flash_mla.__name__)
-+    return flash_mla.get_mla_metadata, decode, prefill
-+
-+
- def _create_flashmla_metadata():
-     if get_platform().is_sm120 or _is_xpu:
-         return None
--    import sgl_kernel.flash_mla as flash_mla
--
--    return flash_mla.get_mla_metadata()[0]
-+    get_mla_metadata, _, _ = _load_flashmla()
-+    return get_mla_metadata()[0]
- 
- 
- # FlashMLA's head64 sm100 decode scheduling constants; not exported, so they hold
-@@ -3812,7 +3848,7 @@ class DeepseekV4AttnBackend(
-                 if _is_xpu:
-                     from sgl_kernel import flash_mla_with_kvcache
-                 else:
--                    from sgl_kernel.flash_mla import flash_mla_with_kvcache
-+                    _, flash_mla_with_kvcache, _ = _load_flashmla()
- 
-                 if self.is_dsv41:
-                     _maybe_precompute_flashmla_sched_meta(
-@@ -3860,7 +3896,7 @@ class DeepseekV4AttnBackend(
-         if _is_xpu:
-             from sgl_kernel import flash_mla_sparse_fwd
-         else:
--            from sgl_kernel.flash_mla import flash_mla_sparse_fwd
-+            _, _, flash_mla_sparse_fwd = _load_flashmla()
- 
-         # q is (b, 1, h_q, d_qk); flash_mla_sparse_fwd takes (s_q, h_q, d_qk).
-         q_flat = q.squeeze(1)
 diff --git a/python/sglang/srt/layers/moe/hash_topk.py b/python/sglang/srt/layers/moe/hash_topk.py
-index d32c600ff200cfb880b64bf5ce9505775e24a8b4..e952271988e1f89c959a42ce681bdcf541c96b56 100644
+index 10ea97f40e33414abf2512426869f49b28106a3b..480d2651086225629c8c958d2ac260b7dd763cca 100644
 --- a/python/sglang/srt/layers/moe/hash_topk.py
 +++ b/python/sglang/srt/layers/moe/hash_topk.py
-@@ -19,6 +19,7 @@ from sglang.srt.layers.moe.topk import (
-     StandardTopKOutput,
+@@ -20,8 +20,10 @@ from sglang.srt.layers.moe.topk import (
      TopKConfig,
      _mask_topk_ids_padded_region,
-+    _simulate_routed_experts,
      _zero_topk_weights_padded_region,
++    apply_routing_simulation,
      remap_topk_for_per_rank_shared_slots,
+     resolve_routing_inputs,
++    routing_simulation_enabled,
  )
-@@ -247,6 +248,17 @@ class HashTopK(nn.Module):
+ from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+ from sglang.srt.runtime_context import get_flags, get_model
+@@ -261,6 +263,19 @@ class HashTopK(nn.Module):
          if _is_hip or _is_npu:
              topk_weights = topk_weights.to(torch.float32)
  
-+        uniform = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
-+        round_robin = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
-+        if uniform and round_robin:
-+            raise ValueError("uniform and round-robin expert simulation are mutually exclusive")
-+        if uniform or round_robin:
-+            _simulate_routed_experts(
++        # Hash routes bypass select_experts. Share its benchmark override before
++        # scaling and physical expert remapping, preserving the shared columns.
++        if routing_simulation_enabled():
++            if (envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
++                    and envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()):
++                raise ValueError("uniform and round-robin expert simulation are mutually exclusive")
++            apply_routing_simulation(
 +                topk_ids, topk_weights, self.num_experts,
-+                num_routed_topk=self.topk-self.num_fused_shared_experts,
-+                layer_id=self.layer_id, random=uniform,
++                num_routed_topk=self.topk - self.num_shared_topk_slots,
++                top_k=self.topk, layer_id=self.layer_id,
++                num_token_non_padded=num_token_non_padded,
 +            )
 +
          if self.apply_routed_scaling_factor_on_output:
              topk_weights = topk_weights * self.routed_scaling_factor
  
-diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
-index 6d8db4e2c3f3f916144ccaaa0c4bed8151a77800..a439a22ea018fa14a5510b83f318403148c75576 100644
---- a/python/sglang/srt/layers/moe/topk.py
-+++ b/python/sglang/srt/layers/moe/topk.py
-@@ -500,6 +500,7 @@ def _simulate_balanced_routing(
-     token_shard_rank: int = 0,
-     num_token_shards: int = 1,
-     seed: Optional[int] = None,
-+    weight_scale: float = 1.0,
- ) -> None:
-     """Benchmark-only fused override (in place): replace ``topk_ids`` with a
-     balanced expert assignment and ``topk_weights`` with ``1/k`` using a single
-@@ -560,7 +561,7 @@ def _simulate_balanced_routing(
-         num_ranks,
-         experts_per_rank,
-         deal_offset,
--        1.0 / k,
-+        weight_scale / k,
-         seed,
-         token_shard_rank,
-         num_token_shards,
-@@ -574,6 +575,33 @@ def _simulate_balanced_routing(
-     )
- 
- 
-+def _simulate_routed_experts(
-+    topk_ids, topk_weights, num_experts, *, num_routed_topk, layer_id, random,
-+    weight_scale=1.0,
-+):
-+    """One benchmark override shared by ordinary and hash TopK.
-+
-+    Keep fused shared columns intact and use identical shard offsets on both
-+    paths. Call before logical-to-physical remapping and padded-row masking.
-+    """
-+    parallel = get_parallel()
-+    if is_moe_input_scattered_across_dp_ranks():
-+        token_shard_rank = parallel.attn_dp_rank
-+        num_token_shards = parallel.attn_dp_size
-+        forward = get_forward()
-+        if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
-+            token_shard_rank = token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
-+            num_token_shards *= parallel.attn_tp_size
-+    else:
-+        token_shard_rank, num_token_shards = 0, 1
-+    _simulate_balanced_routing(
-+        topk_ids[:, :num_routed_topk], topk_weights[:, :num_routed_topk], num_experts,
-+        random=random, num_ranks=parallel.moe_ep_size, layer_id=layer_id,
-+        token_shard_rank=token_shard_rank, num_token_shards=num_token_shards,
-+        weight_scale=weight_scale,
-+    )
-+
-+
- # -------------------------------- TopK ---------------------------------------
- 
- 
-@@ -2827,44 +2855,11 @@ def select_experts(
-         )
- 
-     if routing_overridden:
--        # Benchmark-only: override gating with a balanced expert assignment (so
--        # dummy/random benchmark tokens don't skew MoE load) via a single fused
--        # Triton kernel — one launch instead of the ~5-7 small elementwise ops it
--        # replaces, to minimize timing perturbation. Do NOT use in production.
--        parallel = get_parallel()
--        if is_moe_input_scattered_across_dp_ranks():
--            token_shard_rank = parallel.attn_dp_rank
--            num_token_shards = parallel.attn_dp_size
--            forward = get_forward()
--            if forward.attn_tp_sequence_sharded or forward.attn_input_scattered:
--                # This forward routes attention-TP-local rows (sequence-sharded
--                # attention TP, or the layer-boundary attention input scatter):
--                # each attention-TP rank holds its own slice of the DP shard, so
--                # it is a shard of its own rather than a replica of its peers.
--                token_shard_rank = (
--                    token_shard_rank * parallel.attn_tp_size + parallel.attn_tp_rank
--                )
--                num_token_shards *= parallel.attn_tp_size
--        else:
--            # Gathered MoE presents one global token buffer to every rank, so
--            # its routing must remain identical across those replicas.
--            token_shard_rank, num_token_shards = 0, 1
--
--        override_topk_ids, override_topk_weights = topk_ids, topk_weights
--        if num_routed_topk < top_k:
--            # Only the routed columns are simulated; a fused shared-expert
--            # column keeps the id and weight the router gave it.
--            override_topk_ids = topk_ids[:, :num_routed_topk]
--            override_topk_weights = topk_weights[:, :num_routed_topk]
--        _simulate_balanced_routing(
--            override_topk_ids,
--            override_topk_weights,
--            router_logits.shape[1],
-+        _simulate_routed_experts(
-+            topk_ids, topk_weights, router_logits.shape[1],
-+            num_routed_topk=num_routed_topk, layer_id=layer_id,
-             random=simulate_uniform_experts,
--            num_ranks=parallel.moe_ep_size,
--            layer_id=layer_id,
--            token_shard_rank=token_shard_rank,
--            num_token_shards=num_token_shards,
-+            weight_scale=routed_scaling_factor if apply_routed_scaling_factor_on_output else 1.0,
-         )
-         # The override rewrote every row, including the router-masked ones.
-         padded_rows_masked = False
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index e32fc011409086dc7e5b03b6e80a19900fb4df41..2db7ef183a2bfc0f95e9437679f2782dd71e0088 100644
+index dcec0aa0f5100494e05fe7d95951ff8309f0e9e0..99e51e61e669b1079c9602b061a1964a4462de82 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
-@@ -368,6 +368,9 @@ class GenerateReqInput:
+@@ -369,6 +369,9 @@ class GenerateReqInput:
      # Cache namespace used to isolate otherwise-identical prefixes.
      cache_salt: Optional[Union[List[str], str]] = None
  
@@ -290,7 +110,7 @@ index e32fc011409086dc7e5b03b6e80a19900fb4df41..2db7ef183a2bfc0f95e9437679f2782d
      # Versioned KV-hint envelope, set by a trusted orchestrator after worker
      # selection and never by an application client. Passed through untouched to
      # the HiCache storage backends, each of which reads only the action types it
-@@ -1037,6 +1040,7 @@ class GenerateReqInput:
+@@ -1039,6 +1042,7 @@ class GenerateReqInput:
              priority=self.priority,
              extra_key=self.extra_key[i] if self.extra_key is not None else None,
              cache_salt=(self.cache_salt[i] if self.cache_salt is not None else None),
@@ -298,9 +118,9 @@ index e32fc011409086dc7e5b03b6e80a19900fb4df41..2db7ef183a2bfc0f95e9437679f2782d
              kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
              no_logs=self.no_logs,
              custom_labels=self.custom_labels,
-@@ -1174,6 +1178,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
-     # defaulted tail field so older IPC senders decode as selected mode.
-     sampling_logprobs_mode: SamplingLogprobsMode = "selected"
+@@ -1178,6 +1182,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
+     # LoRA adapter name; KV events namespace this request's blocks by it.
+     lora_name: Optional[str] = None
  
 +    # Append-only IPC field; ordinary senders keep normal cache publication.
 +    skip_radix_cache_insert: bool = False
@@ -308,7 +128,7 @@ index e32fc011409086dc7e5b03b6e80a19900fb4df41..2db7ef183a2bfc0f95e9437679f2782d
      def wrap_pickle_fields(self):
          self.time_stats = wrap_as_pickle(self.time_stats)
  
-@@ -1855,6 +1862,20 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
+@@ -1861,6 +1868,20 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
      message: str = ""
  
  
@@ -330,10 +150,10 @@ index e32fc011409086dc7e5b03b6e80a19900fb4df41..2db7ef183a2bfc0f95e9437679f2782d
      corpus_id: Optional[str] = None
      file_path: Optional[str] = None
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e4341349fa29 100644
+index a50c08585bb539379bd4089b7c6c29ce80355386..f60294ba6919d1fc94575368f36ed41c07640b15 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -150,6 +150,8 @@ from sglang.srt.managers.io_struct import (
+@@ -152,6 +152,8 @@ from sglang.srt.managers.io_struct import (
      GetInternalStateReq,
      GetWeightsByNameReqInput,
      HealthCheckOutput,
@@ -342,7 +162,7 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e434
      InitWeightsSendGroupForRemoteInstanceReqInput,
      InitWeightsSendGroupForRemoteInstanceReqOutput,
      InitWeightsUpdateGroupReqInput,
-@@ -386,6 +388,45 @@ else:
+@@ -389,6 +391,45 @@ else:
  logger = logging.getLogger(__name__)
  
  
@@ -388,7 +208,7 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e434
  def _prewarm_hccl_group(device, group, device_module):
      warmup_tensor = torch.zeros(1, dtype=torch.int32, device=device)
      torch.distributed.all_reduce(warmup_tensor, group=group)
-@@ -1749,6 +1790,7 @@ class Scheduler(
+@@ -1832,6 +1873,7 @@ class Scheduler(
                  (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                  (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                  (FlushCacheReqInput, self.flush_wrapper.handle),
@@ -396,7 +216,7 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e434
                  (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                  (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                  (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
-@@ -2908,6 +2950,11 @@ class Scheduler(
+@@ -3032,6 +3074,11 @@ class Scheduler(
              )
              req.tokenizer = self.tokenizer
  
@@ -408,7 +228,7 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e434
              if radix_native_session:
                  req.session_generation = self.tree_cache.ensure_session_generation(
                      recv_req.session_id
-@@ -5345,6 +5392,35 @@ class Scheduler(
+@@ -5515,6 +5562,35 @@ class Scheduler(
  
          return DetachHiCacheStorageReqOutput(success=False, message=msg)
  
@@ -445,10 +265,10 @@ index 79efa0bacc63b49c08540af6bcc644576e1b12a0..8a943f90d11490f8d51476536b36e434
          """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
          if self.is_fully_idle(ignore_waiting=self._engine_paused):
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index f62afbae8ed6023cdb161649af1eb70120437731..fefde68ec5ffea23a0c26f6055b1707fa28c4b5b 100644
+index df58b81749b06c980e4cff27b559d5cd672af2c2..78ce4ca9745b27d732304f0dbb98642a2aaa3d22 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -41,6 +41,8 @@ from sglang.srt.managers.io_struct import (
+@@ -44,6 +44,8 @@ from sglang.srt.managers.io_struct import (
      GetInternalStateReqOutput,
      GetWeightsByNameReqInput,
      GetWeightsByNameReqOutput,
@@ -457,7 +277,7 @@ index f62afbae8ed6023cdb161649af1eb70120437731..fefde68ec5ffea23a0c26f6055b1707f
      InitWeightsSendGroupForRemoteInstanceReqInput,
      InitWeightsSendGroupForRemoteInstanceReqOutput,
      InitWeightsUpdateGroupReqInput,
-@@ -125,6 +127,7 @@ _COMMUNICATOR_SPECS = [
+@@ -128,6 +130,7 @@ _COMMUNICATOR_SPECS = [
      ("slow_down", SlowDownReqOutput),
      ("pd_role_switch", PdRoleSwitchReqOutput),
      ("flush_cache", FlushCacheReqOutput),
@@ -465,7 +285,7 @@ index f62afbae8ed6023cdb161649af1eb70120437731..fefde68ec5ffea23a0c26f6055b1707f
      ("add_external_corpus", AddExternalCorpusReqOutput),
      ("remove_external_corpus", RemoveExternalCorpusReqOutput),
      ("list_external_corpora", ListExternalCorporaReqOutput),
-@@ -329,6 +332,12 @@ class TokenizerControlMixin:
+@@ -333,6 +336,12 @@ class TokenizerControlMixin:
              self.mm_processor.clear_preprocess_cache()
          return result
  
@@ -479,10 +299,10 @@ index f62afbae8ed6023cdb161649af1eb70120437731..fefde68ec5ffea23a0c26f6055b1707f
          """Clear the hierarchical cache storage."""
          self.auto_create_handle_loop()
 diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index 3dd350f411ed36b6339794e1489909ab81f07297..16ad19bcd9c3c7ae27c0acd73980692c8df4354e 100644
+index ca3453f966aed0294f095519fed1e9af2e9a2771..a4f1d3b1e9033652a70c7b16d7d7498bfa83e14e 100644
 --- a/python/sglang/srt/managers/tokenizer_manager.py
 +++ b/python/sglang/srt/managers/tokenizer_manager.py
-@@ -902,6 +902,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -901,6 +901,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
  
          # Normalize the request
          obj.normalize_batch_and_arguments()
@@ -494,7 +314,7 @@ index 3dd350f411ed36b6339794e1489909ab81f07297..16ad19bcd9c3c7ae27c0acd73980692c
          self._set_default_priority(obj)
          if (
              isinstance(obj, GenerateReqInput)
-@@ -1618,6 +1623,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+@@ -1617,6 +1622,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                  kv_hints=obj.kv_hints,
                  extra_key=obj.extra_key,
                  cache_salt=obj.cache_salt,
@@ -503,11 +323,11 @@ index 3dd350f411ed36b6339794e1489909ab81f07297..16ad19bcd9c3c7ae27c0acd73980692c
                  token_type_ids=token_type_ids,
                  need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,
 diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
-index d1399f088dc0c8236497fb8c956a3b5a89e9865d..6038d5104cb74023d24b59e5994465b754176348 100644
+index 1678a697e38ea57e0da6ac783c196c855019655f..969d573e14b3e9f5a559dee33739c66e1c39531f 100644
 --- a/python/sglang/srt/mem_cache/unified_radix_cache.py
 +++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
-@@ -856,6 +856,233 @@ class UnifiedRadixCache(BasePrefixCache):
-         self._free_values(result.device_frees, result.host_frees)
+@@ -936,6 +936,233 @@ class UnifiedRadixCache(BasePrefixCache):
+         self._apply_eviction_result(result)
          self._accumulate_tracker(tracker, result.tracker)
  
 +    def _experiment_device_state(self, prefix_ids: list[int], *, action: str) -> dict:
@@ -740,42 +560,11 @@ index d1399f088dc0c8236497fb8c956a3b5a89e9865d..6038d5104cb74023d24b59e5994465b7
      def _drop_subtree_no_host(
          self, node_id: NodeId, tracker: dict[ComponentType, int]
      ) -> bool:
-diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
-index e3618f516f55ff8ca727a4fb3b17788e66a7a330..5f3b15436129d9d4a7a614f46e6f2feb47f11098 100644
---- a/python/sglang/srt/model_executor/model_runner.py
-+++ b/python/sglang/srt/model_executor/model_runner.py
-@@ -34,6 +34,7 @@ from sglang.srt.configs.model_config import (
-     AttentionArch,
-     ModelConfig,
-     ModelImpl,
-+    is_deepseek_v4,
- )
- from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
- from sglang.srt.debug_utils.dumper import dumper
-@@ -193,6 +194,7 @@ from sglang.srt.runtime_context import (
-     get_model,
-     get_observability,
-     get_parallel,
-+    get_platform,
-     get_schedule,
-     get_spec,
-     max_speculative_num_draft_tokens,
-@@ -693,6 +695,10 @@ class ModelRunner:
-             )
- 
-     def initialize(self):
-+        if get_platform().is_sm90 and is_deepseek_v4(self.model_config.hf_config):
-+            from sglang.srt.layers.attention.deepseek_v4_backend import _load_flashmla
-+
-+            _load_flashmla()
-         self.init_memory_saver_adapter()
-         self.maybe_init_remote_instance_transfer_engine()
-         self.maybe_init_expert_location_metadata()
 diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
-index 9fc65d822b10cadd3da88563ad8e0ca4028a1634..b64ee025dacd2dcc8cb0a192ac7b2b24f68d0eb5 100644
+index 64d781ea7ff14973d528287e5d33c4666747b516..29a7a1d94673abca30d5e5e25c1a1c7c84665aad 100644
 --- a/python/sglang/srt/model_loader/weight_utils.py
 +++ b/python/sglang/srt/model_loader/weight_utils.py
-@@ -1750,6 +1750,19 @@ def initialize_capture_safe_weights(
+@@ -1737,6 +1737,19 @@ def initialize_capture_safe_weights(
              param.fill_(value)
  
  
@@ -795,41 +584,87 @@ index 9fc65d822b10cadd3da88563ad8e0ca4028a1634..b64ee025dacd2dcc8cb0a192ac7b2b24
  def initialize_dummy_weights(
      model: torch.nn.Module,
      low: float = -1e-3,
-@@ -1768,10 +1781,26 @@ def initialize_dummy_weights(
+@@ -1755,8 +1768,20 @@ def initialize_dummy_weights(
      is fixed, the random values generated by this function only depends on
      the parameter's number of elements and its data type.
      """
 -    for name, param in model.state_dict().items():
 +    state = model.state_dict()
 +    for name, param in state.items():
-+        # MXFP4 routed experts are packed integer bytes, not floating tensors.
-+        # Initialize them before backend swizzling; every E2M1 nibble is finite.
-+        # The E8M0 sibling scale distinguishes these from unrelated int weights.
++        # Packed V4 experts and their byte-encoded scales must agree regardless
++        # of state_dict iteration order. Other FP4 global scales keep upstream defaults.
 +        scale = state.get(name + "_scale_inv")
 +        if (param.dtype in (torch.int8, torch.uint8) and scale is not None
 +                and scale.dtype == torch.float8_e8m0fnu):
 +            initialize_dummy_mxfp4(param, scale, seed)
 +            continue
          if torch.is_floating_point(param):
-             if name.endswith("weight_scale_inv"):
--                param.fill_(1.0)
++            if name.endswith("_scale_inv") and param.dtype == torch.float8_e8m0fnu:
 +                weight = state.get(name.removesuffix("_scale_inv"))
-+                if (param.dtype == torch.float8_e8m0fnu and weight is not None
-+                        and weight.dtype in (torch.int8, torch.uint8)):
-+                    # UE8M0 byte 115 = 2**-12: E2M1 magnitudes stay near the
-+                    # existing +/-1e-3 dummy range, without a BF16 weight copy.
-+                    param.view(torch.uint8).fill_(115)
-+                else:
-+                    param.fill_(1.0)
-                 continue
-             generator = torch.Generator(device=param.data.device)
-             generator.manual_seed(seed)
-diff --git a/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py b/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
-index 203dbe3ac9df5db5dd3aa518623bda95ab852be2..c19559b9517c8bc07148b3edc863920557b1678f 100644
---- a/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
-+++ b/test/registered/unit/mem_cache/test_unified_radix_cache_unittest.py
-@@ -12035,5 +12035,185 @@ class TestStreamingSessionLockLifecycle(CustomTestCase):
-         cache.sanity_check()
++                if weight is not None and weight.dtype in (torch.int8, torch.uint8):
++                    continue  # initialized alongside its packed weight
+             # Neutral FP4 global scales keep fused gate/up projections compatible.
+             if name.endswith(("weight_scale_inv", "weight_scale_2")):
+                 param.fill_(1.0)
+diff --git a/test/registered/moe/test_hash_topk.py b/test/registered/moe/test_hash_topk.py
+index 530faf6806bfa4ebc34332cad0da8218aa586eaf..441d3b135f988105f6c7091f896838cd2ad3597b 100644
+--- a/test/registered/moe/test_hash_topk.py
++++ b/test/registered/moe/test_hash_topk.py
+@@ -90,6 +90,28 @@ def test_hash_topk_remaps_per_rank_fused_shared_slots(monkeypatch, use_aiter):
+     assert recorded["topk_ids"].tolist() == [[0, 65], [63, 127]]
+ 
+ 
++def test_hash_topk_round_robin_preserves_shared_column(monkeypatch):
++    # Run the HashTopK forward path on CPU, replacing only the Triton kernel.
++    def simulate(ids, weights, num_experts, **options):
++        assert not options["random"]
++        assert ids.shape == (8, 2)
++        ids.copy_(torch.arange(ids.numel()).reshape_as(ids) % num_experts)
++        weights.fill_(options["weight_scale"] / ids.shape[1])
++
++    monkeypatch.setattr(topk_module, "_simulate_balanced_routing", simulate)
++    with (
++        get_model().override(shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)),
++        hash_topk_module.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
++        hash_topk_module.envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.override(True),
++    ):
++        router = HashTopK(topk=2, num_experts=4, vocab_size=1, scoring_func="sqrtsoftplus")
++        result = router(torch.zeros(8, 4), torch.zeros(8, 4), torch.zeros(8, dtype=torch.long))
++
++    assert result.topk_ids.tolist() == [[0, 1, 4], [2, 3, 4]] * 4
++    torch.testing.assert_close(result.topk_weights[:, :2], torch.full((8, 2), 0.5))
++    torch.testing.assert_close(result.topk_weights[:, 2], torch.full((8,), 1 / router.routed_scaling_factor))
++
++
+ def test_hash_topk_empty_output_keeps_per_rank_shared_slot(monkeypatch):
+     monkeypatch.setattr(
+         hash_topk_module, "has_per_rank_fused_shared_slots", lambda *_args: True
+diff --git a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
+index 0a9ff65d452c0ec7477edb612ed6702721bb43bd..cb69394dd8f50f674a015818fb500e3421193ac7 100644
+--- a/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
++++ b/test/registered/unit/mem_cache/unified_radix_cache/test_unified_radix_cache_hicache.py
+@@ -1,8 +1,11 @@
+ import unittest
+ from array import array
+ from dataclasses import replace
++from types import SimpleNamespace
+ from unittest import mock
+ 
++import torch
++
+ from sglang.srt.mem_cache.base_prefix_cache import (
+     EvictParams,
+     InitLoadBackParams,
+@@ -18,6 +21,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
+ from sglang.srt.mem_cache.unified_cache.components.base import (
+     ComponentType,
+ )
++from sglang.test.test_utils import CustomTestCase
+ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+ from sglang.test.kits.unified_radix_cache.config import (
+     CacheConfig,
+@@ -1130,5 +1134,185 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
+ define_config_test_classes(UnifiedRadixCacheHiCacheSuite, globals())
  
  
 +@unittest.skipUnless(torch.cuda.is_available(), "cache fixtures need CUDA")

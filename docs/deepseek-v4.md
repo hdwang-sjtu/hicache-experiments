@@ -4,7 +4,9 @@
 
 目标模型是 `deepseek-ai/DeepSeek-V4-Flash`，版本固定在实验 YAML。保留原版 FP4 专家与 FP8 dense/attention 结构，使用 dummy 权重，不下载权重分片。该模型配置不适用于 V4.1 或其他 V4 变体。
 
-**双 H200 NVL 已通过 eager 和 breakable CUDA Graph 的 cold/L1 小网格。** TP=2、EP=1、dummy 权重，每种模式各得到 24 条有效样本。这里的容量验收覆盖下文的小网格，128K 长输入另测。
+**v0.5.22 实验补丁在双 H200 NVL 上通过了 eager 和 breakable CUDA Graph 的 cold/L1 小网格。** TP=2、EP=1、dummy 权重，每种模式各得到 24 条有效样本。这里的容量验收覆盖下文的小网格，128K 长输入另测。
+
+v0.5.23 的本轮推理验证使用 RTX 6000 Ada 上的 Qwen3.5-0.8B。DeepSeek V4 Flash 在双 H200 上的端到端验证仍需用新版本重跑。
 
 ## 从小网格开始
 
@@ -30,7 +32,7 @@ python3 run_all.py deepseek-v4-flash \
 
 H200 使用 FlashInfer MXFP4 W4A16 路径：FP4 专家权重、BF16 激活、FP8 KV。`swa-full-tokens-ratio: 1.0` 是首版保守页预算，避免显式限制 KV 容量后，SWA 配额小于一次 chunk；它不表示把滑动窗口改成全注意力。需要宿主机创建 Docker 时改用 `--runtime docker`，默认镜像和 SGLang 源码仍由版本锁固定。
 
-服务在 H200 加载权重前检查 FlashMLA，优先使用固定镜像的 `sgl_kernel.flash_mla`。当运行环境把它移到独立 `flash_mla` 包时，使用该包的 legacy 内核，沿用原版 V4 的 KV 布局。所选路径记录在 `server/server.log`。首次启动还会预编译 DeepGEMM，等服务就绪后才开始采样。
+SGLang v0.5.23 通过官方 `sgl-flash-mla` 加载 FlashMLA，并按 KV 布局为原版 V4 选择 legacy 内核。首次启动还会预编译 DeepGEMM，等服务就绪后才开始采样。
 
 ## 扩大 P/S 网格
 

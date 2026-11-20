@@ -1,7 +1,7 @@
 {
-  "image": "lmsysorg/sglang@sha256:b4323a896f349d43a267c419c0267538b06c64a73110a0d0fd87496234df5dcd",
+  "image": "lmsysorg/sglang@sha256:d6f6d9720febe26aad1e40649a401cddd8504feb1d70de6b7ea374ff71785931",
   "sglang_repository": "https://github.com/sgl-project/sglang.git",
-  "sglang_base": "baa9befa381511cd4d56f83980951e5a45fffc6d",
+  "sglang_base": "297e54fd105e974cdf401e5b4d20253a22c16f90",
   "patch": "patches/sglang-hicache-experiment.patch",
-  "patch_sha256": "640848bf3b7c6814d390d5659a30abc2024e9e9ef5164a0352245e38bb9bcc5c"
+  "patch_sha256": "5782c285ed2a87092197960cd075b0862b39cff8e4503abe841948b85549628b"
 }

@@ -23,6 +23,12 @@
 
 122B 选择 qwen35-122b-128k，再按实例配置 TP/EP、P/S、容量和显存比例。35B 验收不代表 122B 或其他 GPU 的容量已经通过。
 
+## v0.5.23 单卡验证
+
+RTX 6000 Ada 上使用 Qwen3.5-0.8B 真实权重和原始路由。对同一段 128-token 输入，原版 v0.5.23 eager 与实验补丁版 breakable prefill CUDA Graph 贪心生成的 8 个 token ID 逐个一致。
+
+在同一台机器上，`run_all.py` 以 P=2048、S=128/512 跑 cold、L1、L2，每组两次，共 12 个有效样本。每个样本回放一次 prefill Graph。Cold 计算 P+S，L1 从 GPU 命中 2048 个 token，L2 从主存恢复 2048 个 token 和 GDN 状态，两个命中组都只计算 S。多卡 MoE 的历史实测版本见[实验记录](experiments/README.md)。
+
 ## 精确 P 检查点
 
 Qwen3.5 混合注意力需要同时恢复完整 P 的全注意力 KV 与 GDN 线性状态。项目补丁保留 extra_buffer 检查点，并验收备份、GPU 状态、CPU 状态及逐 rank 操作。

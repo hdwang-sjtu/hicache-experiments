@@ -53,8 +53,10 @@ CONTEXT_LENGTH=40960 MAX_TOTAL_TOKENS=36864 GPU=3 HICACHE=1 RUN_ID=l2-demo CONTA
 服务就绪后，在终端 B **先执行真实树/allocator 的定向逐出测试**：
 
 ```bash
-docker exec --workdir /sgl-workspace/sglang/test/registered/unit/mem_cache hicache-l2 \
-  python -m unittest test_unified_radix_cache_unittest.TestHiCacheExperiment -v
+docker exec --env PYTHONPATH=/sgl-workspace/sglang/python \
+  --workdir /sgl-workspace/sglang/test/registered/unit/mem_cache/unified_radix_cache hicache-l2 \
+  python -m unittest test_unified_radix_cache_hicache.TestHiCacheExperiment \
+    test_unified_radix_cache_hicache.TestHybridHiCacheExperiment -v
 ```
 
 这组测试检查 P 边界拆分、后缀子节点、锁引用、备份未完成、重复逐出和额外分支，使用真实树及 device allocator；host 槽位管理被替代，真实 D2H/H2D 需由下一条实验验证。

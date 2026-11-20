@@ -4,7 +4,6 @@ from array import array
 from contextlib import redirect_stdout
 from copy import deepcopy
 from enum import Enum, auto
-import functools
 import importlib.util
 import io
 import json
@@ -44,58 +43,6 @@ class V4Configuration(unittest.TestCase):
                         dict(context_length=2048), dict(suffix_lengths=[65536])):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.job(**options)
-
-
-class FlashMLACompatibility(unittest.TestCase):
-    def setUp(self):
-        self.load_module = Mock()
-        self.load = added_function(
-            "_load_flashmla",
-            dict(import_module=self.load_module, functools=functools, logger=Mock()),
-        )
-
-    def test_bundled_extension_keeps_its_original_api(self):
-        bundled = Mock(__name__="sgl_kernel.flash_mla")
-        self.load_module.return_value = bundled
-        self.assertEqual(
-            self.load(),
-            (bundled.get_mla_metadata, bundled.flash_mla_with_kvcache, bundled.flash_mla_sparse_fwd),
-        )
-        bundled.get_mla_metadata.assert_called_once_with()
-        self.load_module.assert_called_once_with("sgl_kernel.flash_mla")
-
-    def test_standalone_extension_uses_legacy_kernels(self):
-        standalone = Mock(__name__="flash_mla.flash_mla_interface")
-        self.load_module.side_effect = [
-            ModuleNotFoundError(name="sgl_kernel.flash_mla"), standalone,
-        ]
-        metadata, decode, prefill = self.load()
-        self.assertIs(metadata, standalone.get_mla_metadata)
-        standalone.get_ops.assert_called_once_with(use_legacy=True)
-        decode(q="decode")
-        prefill(q="prefill")
-        standalone.flash_mla_with_kvcache.assert_called_once_with(q="decode", use_legacy=True)
-        standalone.flash_mla_sparse_fwd.assert_called_once_with(
-            q="prefill", use_legacy=True, return_log2_lse=True,
-        )
-
-    def test_legacy_extension_load_failure_keeps_the_cause(self):
-        standalone = Mock(__name__="flash_mla.flash_mla_interface")
-        cause = OSError("legacy extension ABI mismatch")
-        standalone.get_ops.side_effect = cause
-        self.load_module.side_effect = [
-            ModuleNotFoundError(name="sgl_kernel.flash_mla"), standalone,
-        ]
-        with self.assertRaisesRegex(ImportError, "legacy sparse kernels") as error:
-            self.load()
-        self.assertIs(error.exception.__cause__, cause)
-
-    def test_missing_dependency_of_bundled_extension_does_not_switch_api(self):
-        self.load_module.side_effect = ModuleNotFoundError("missing module", name="torch")
-        with self.assertRaises(ModuleNotFoundError) as error:
-            self.load()
-        self.assertEqual(error.exception.name, "torch")
-        self.load_module.assert_called_once_with("sgl_kernel.flash_mla")
 
 
 class DeviceInspection(unittest.TestCase):
@@ -230,7 +177,7 @@ class DeviceMetrics(unittest.TestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'), '张量检查需要 CPU Torch；可在固定镜像内运行')
-class PackedWeightsAndRouting(unittest.TestCase):
+class PackedWeights(unittest.TestCase):
     def test_packed_fp4_initialization_is_finite_nonzero_and_seeded(self):
         import torch
         initialize = added_function('initialize_dummy_mxfp4', dict(torch=torch))
@@ -249,33 +196,6 @@ class PackedWeightsAndRouting(unittest.TestCase):
             self.assertGreater(int(torch.count_nonzero(dequant)), 0)
             initialize(weight, scale, 1235)
             self.assertFalse(torch.equal(weight, expected))
-
-    def test_shared_routing_helper_preserves_shared_expert_and_scales(self):
-        import torch
-        calls = []
-        def override(ids, weights, num_experts, **options):
-            calls.append(options)
-            # CPU reference for the existing Triton assignment, EP=1.
-            k = ids.shape[1]
-            ids.copy_((torch.arange(ids.numel()).reshape_as(ids)+options['layer_id']) % num_experts)
-            weights.fill_(options['weight_scale']/k)
-        simulate = added_function('_simulate_routed_experts', dict(
-            get_parallel=lambda: NS(moe_ep_size=1),
-            is_moe_input_scattered_across_dp_ranks=lambda: False,
-            _simulate_balanced_routing=override))
-        ids = torch.full((1024, 7), 256, dtype=torch.int32)
-        weights = torch.full((1024, 7), .75)
-        simulate(ids, weights, 256, num_routed_topk=6, layer_id=2, random=False, weight_scale=1.5)
-        self.assertTrue((ids[:, -1] == 256).all())
-        self.assertTrue((weights[:, -1] == .75).all())
-        self.assertTrue((weights[:, :6] == .25).all())
-        counts = torch.bincount(ids[:, :6].flatten().long(), minlength=256)
-        self.assertEqual(int(counts.max()-counts.min()), 0)
-        cold = ids.clone()
-        simulate(ids, weights, 256, num_routed_topk=6, layer_id=2, random=False)
-        # P/chunk 都按 256 对齐，轮转周期 128，因此 warm hit 的 S 相位相同。
-        self.assertTrue(torch.equal(cold[:128, :6], ids[256:384, :6]))
-        self.assertEqual(calls[0]['num_token_shards'], 1)
 
 
 if __name__ == '__main__':
