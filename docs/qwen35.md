@@ -57,7 +57,7 @@ prefill_forward_gpu_ms 是最慢 rank 的原生 extend CUDA Event 区间，可�
 
 ## 从临时 L1 项目吸收的经验
 
-以下链接固定到历史提交；其中旧入口和镜像内 SGLang 仅用于解释当时的证据，不是当前项目的运行命令。原始结果继续保存在 `hicache-experiments-vast-l1/results/native-l1/`，本次不搬迁、不改写。
+以下链接固定到历史提交，记录当时使用的入口和镜像内 SGLang。原生 L1 实验的原始结果保存在本地主项目的 `results/native-l1/`，同期 Qwen3.5 混合缓存实验的原始结果保存在 `results/hybrid/`。
 
 - [35B TP2 验收](https://github.com/hdwang-sjtu/hicache-experiments-vast-l1/blob/8bd1fd289aa53de41a4d174d1482c45700c3d88d/docs/experiments/2026-11-04-qwen35-native-l1.md)：逐 rank 检查计算量、缓存命中和输出对照。
 - [EP 与容量移植](https://github.com/hdwang-sjtu/hicache-experiments-vast-l1/blob/8bd1fd289aa53de41a4d174d1482c45700c3d88d/docs/experiments/2026-11-04-ep-capacity-port.md)：EP 标签和实际 KV 容量需要同时核对。
