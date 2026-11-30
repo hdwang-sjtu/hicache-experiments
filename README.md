@@ -2,7 +2,7 @@
 
 测量已缓存 P tokens 后，再处理 S tokens 的 prefill 时间，支持 cold、GPU L1 命中和 CPU L2 恢复。1K=1024 tokens。
 
-**默认使用 dummy 随机权重、round-robin MoE 路由和 breakable prefill CUDA Graph。** 不下载模型权重，只准备配置、tokenizer 和 processor；仍然执行完整模型计算并占用相应显存。
+**MoE 配置默认使用 dummy 随机权重、round-robin MoE 路由和 breakable prefill CUDA Graph。** 不下载模型权重，只准备配置、tokenizer 和 processor；仍然执行完整模型计算并占用相应显存。
 
 同一个 P 下，所有 S、预热和重复测量默认共用一次 P 准备。每次 P+S 请求只读取共享 P，新增 KV/GDN 状态在请求结束时释放，因此 S 每次都重新计算。cold/reference 仍完整计算 P+S，集中在准备 P 之前运行。
 
@@ -16,6 +16,14 @@
       --groups l1 --repeats 3
 
 先加 --dry-run 可检查最终配置，不下载、不启动、不写目录。只有 Docker 的宿主机增加 --runtime docker，可用 --image lmsysorg/sglang:dev 选择本地镜像。
+
+同一批内测多条等长、互不共享前缀的请求，可追加 `--batch-sizes`。例如在 SGLang 容器中用 Qwen3.5-0.8B 真实权重验证 cold 和独立 L1：
+
+    python3 run_all.py qwen35-08b --runtime native \
+      --prefix-lengths 1k 4k 8k --suffix-lengths 256 1k \
+      --batch-sizes 1 2 4 --chunked-prefill-size 32k --groups cold l1 --repeats 5
+
+`results/<run-id>/samples/samples.csv` 每行提交一次 B 条输入；`single_forward_gpu_ms` 是调度日志和计数器确认的一次完整 forward 的 GPU 毫秒数，发生分块时留空。换模型时选择相应配置名，可继续覆盖 P、S、B 和 TP/EP。[合批指标与分块](docs/usage.md#独立请求合批)
 
 DeepSeek V4 Flash 使用 `deepseek-v4-flash` 配置测 cold/L1，支持同一 P 复用。双 H200 已通过 eager 和 Graph 的小网格验证，具体配置和长输入测试步骤见 [V4 运行文档](docs/deepseek-v4.md)。
 

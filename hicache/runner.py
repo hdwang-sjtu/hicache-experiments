@@ -31,7 +31,7 @@ from hicache import config as serve_config
 PROJECT = Path(__file__).resolve().parents[1]
 # 路径与服务地址由总控掌握；诊断 Profiler/遥测仍使用独立 Driver。
 TEST_OPTIONS = {
-    "prefix-lengths", "suffix-lengths", "groups", "output-length", "repeats", "max-attempts",
+    "prefix-lengths", "suffix-lengths", "batch-sizes", "groups", "output-length", "repeats", "max-attempts",
     "warmup-rounds", "seed", "timeout", "ready-timeout", "no-plot", "gpu-timing", "note", "text-file", "prefix-reuse",
 }
 
@@ -96,7 +96,9 @@ def verify_results(directory, expected):
     config = json.loads((directory / "config.json").read_text())
     if config.get("status") != "complete":
         raise RuntimeError("Driver 没有报告 complete")
-    if expected.prefix_reuse and any(g != 'cold' for g in expected.groups):
+    sizes = getattr(expected, "batch_sizes", [1])
+    batched = max(sizes) > 1
+    if not batched and expected.prefix_reuse and any(g != 'cold' for g in expected.groups):
         # 独立核对实际请求数，不能只相信配置里声明了复用。
         prepared = Counter()
         with (directory / 'responses.jsonl').open() as events:
@@ -106,8 +108,8 @@ def verify_results(directory, expected):
                     prepared[event['response']['meta_info']['prompt_tokens']] += 1
         if prepared != Counter({p: 1 for p in expected.prefix_lengths}):
             raise RuntimeError(f'复用模式应每个 P 只准备一次，实际：{dict(prepared)}')
-    wanted = {(p, s, group): expected.repeats for p in expected.prefix_lengths
-              for s in expected.suffix_lengths for group in expected.groups}
+    wanted = {(p, s, group, b): expected.repeats for p in expected.prefix_lengths
+              for s in expected.suffix_lengths for group in expected.groups for b in sizes}
     counts = Counter()
     records = {}
     if expected.gpu_timing:
@@ -123,9 +125,9 @@ def verify_results(directory, expected):
     with (directory / "samples.csv").open() as file:
         for row in csv.DictReader(file):
             if row["valid"] == "True":
-                if expected.prefix_reuse and row['group'] != 'cold' and row.get('prefix_reuse') != 'True':
+                if not batched and expected.prefix_reuse and row['group'] != 'cold' and row.get('prefix_reuse') != 'True':
                     raise RuntimeError('命中样本未记录启用前缀复用')
-                if expected.gpu_timing:
+                if expected.gpu_timing and not batched:
                     record = records[row["request_id"]]
                     before = {int(k): v for k, v in record["before"].items()}
                     after = {int(k): v for k, v in record["after"].items()}
@@ -138,7 +140,12 @@ def verify_results(directory, expected):
                     value = max(v["seconds"] for v in delta.values()) * 1000
                     if not math.isclose(value, float(row["prefill_forward_gpu_ms"])):
                         raise RuntimeError("CSV 与逐 rank 计时不符")
-                counts[(int(row["prefix_length"]), int(row["suffix_length"]), row["group"])] += 1
+                size = int(row.get("batch_size", 1))
+                p, s = int(row["prefix_length"]), int(row["suffix_length"])
+                if batched:
+                    from hicache.batches import verify_batch
+                    verify_batch(row, records, config["benchmark_modes"]["prefill_graph"])
+                counts[(p, s, row["group"], size)] += 1
     if dict(counts) != wanted:
         raise RuntimeError(f"有效样本未满足实验配置：{dict(counts)}")
     return dict(valid_samples=sum(counts.values()), combinations=len(counts), files=required)
@@ -203,7 +210,7 @@ class Job:
             raise ValueError(f"test 仅支持这些 Driver 参数：{sorted(TEST_OPTIONS)}")
         if not {"prefix-lengths", "suffix-lengths", "groups", "repeats"} <= settings.keys():
             raise ValueError("实验需显式指定 prefix-lengths、suffix-lengths、groups、repeats")
-        for key in ("prefix_lengths", "suffix_lengths", "groups", "repeats", "no_plot", "prefix_reuse"):
+        for key in ("prefix_lengths", "suffix_lengths", "batch_sizes", "groups", "repeats", "no_plot", "prefix_reuse"):
             value = getattr(args, key, None)
             if value is not None:
                 settings[key.replace("_", "-")] = value
@@ -237,10 +244,16 @@ class Job:
         hybrid = "mamba-radix-cache-strategy" in server
         device_experiment = (not server.get('enable-hierarchical-cache')
                              and server.get('enable-hicache-experiment'))
-        if hybrid or device_experiment:
+        batch_size = max(self.test.batch_sizes)
+        if hybrid or device_experiment or batch_size > 1:
             required = max(self.test.prefix_lengths) + max(self.test.suffix_lengths) + self.test.output_length
             defaults = {"context-length": max(16384, ((required + 2047) // 2048) * 2048)}
             defaults["max-total-tokens"] = max(32768, defaults["context-length"])
+            if batch_size > 1:
+                page = server.get("page-size", 1)
+                per_request = ((required + page - 1) // page) * page
+                pool = batch_size * per_request
+                defaults["max-total-tokens"] = max(defaults["max-total-tokens"], ((pool + 2047) // 2048) * 2048)
             for key, value in defaults.items():
                 variable = "CONTEXT_LENGTH" if key == "context-length" else "MAX_TOTAL_TOKENS"
                 if variable not in self.env:
@@ -252,17 +265,21 @@ class Job:
                 raise ValueError("缓存实验要求 GPU timing 和单 token 输出；Qwen3.5 仍需 HiCache")
             if device_experiment and 'l2' in self.test.groups:
                 raise ValueError('仅 GPU 缓存实验不支持 L2')
+            if batch_size > 1 and server["max-total-tokens"] < pool:
+                raise ValueError(f"整批 KV 容量不足：需要至少 {pool} 个 token 槽")
             if min(server["context-length"], server["max-total-tokens"]) < required:
                 raise ValueError("实际配置容量必须至少为 P+S+1")
             chunk = server["chunked-prefill-size"]
             grid = 256 if hybrid else server.get('page-size', 1)
-            if grid < 1 or chunk <= 0 or chunk > server["context-length"] or chunk % grid:
+            if grid < 1 or chunk <= 0 or (batch_size == 1 and chunk > server["context-length"]) or chunk % grid:
                 raise ValueError(f"chunk 必须为 {grid} 的正整数倍且不超过 context")
             if max(self.test.suffix_lengths) > chunk:
                 raise ValueError("S 超过 chunk；L1/L2 后缀要求一次 Forward")
             if any(p % grid for p in self.test.prefix_lengths):
                 raise ValueError(f"前缀需按 {grid} 对齐")
-            server["max-prefill-tokens"] = server["context-length"]
+            if batch_size > 1 and "l1" in self.test.groups and batch_size * max(self.test.suffix_lengths) > chunk:
+                raise ValueError("一次 L1 合批需要 batch_size × S 不超过 chunk")
+            server["max-prefill-tokens"] = max(server["context-length"], chunk)
         tp, ep = server.get("tp-size", 1), server.get("ep-size", 1)
         if tp not in (1, 2, 4) or ep not in (1, tp):
             raise ValueError("支持 TP=1/2/4、EP=1 或 EP=TP")
@@ -576,6 +593,7 @@ def main():
     parser.add_argument("--port", type=int)
     parser.add_argument("--tp", type=int, choices=[1, 2, 4])
     parser.add_argument("--ep", type=int, choices=[1, 2, 4])
+    parser.add_argument("--batch-sizes", nargs="+", type=serve_config.positive_length)
     parser.add_argument("--prefix-lengths", nargs="+", type=serve_config.positive_length)
     parser.add_argument("--suffix-lengths", nargs="+", type=serve_config.positive_length)
     parser.add_argument("--groups", nargs="+", choices=["cold", "l1", "l2"])

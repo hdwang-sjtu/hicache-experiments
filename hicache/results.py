@@ -75,6 +75,7 @@ def summarize_rows(rows, config, metrics, valid_column="valid"):
                 valid = [r for r in selected if r.get(valid_column, r["valid"]) == "True"]
                 for metric in metrics:
                     values = [float(r[metric]) for r in valid if r[metric]]
+                    measured = len(values) if metric == "single_forward_gpu_ms" else len(valid)
                     summaries.append(
                         dict(
                             prefix_length=p,
@@ -82,10 +83,10 @@ def summarize_rows(rows, config, metrics, valid_column="valid"):
                             group=group,
                             metric=metric,
                             attempted=len(selected),
-                            valid=len(valid),
-                            invalid=len(selected) - len(valid),
+                            valid=measured,
+                            invalid=len(selected) - measured,
                             required=config["arguments"]["repeats"],
-                            complete=len(valid) >= config["arguments"]["repeats"],
+                            complete=measured >= config["arguments"]["repeats"],
                             median=statistics.median(values) if values else None,
                             p95=percentile(values, .95) if values else None,
                         )
@@ -100,7 +101,25 @@ def analyze(directory, no_plot=False):
         rows = list(csv.DictReader(f))
     # 老结果没有 H2D 列，不能把“未测量”填成零。
     metrics = list(TIMES) + [key for key in (*LOAD_FIELDS, FORWARD_FIELD) if any(r.get(key) for r in rows)]
-    summaries = summarize_rows(rows, config, metrics)
+    sizes = config["arguments"].get("batch_sizes", [1])
+    batched = max(sizes) > 1
+    if batched:
+        # 历史批量 CSV 只有整批累计时间，但保留了每一步实际执行的形状。
+        for r in rows:
+            if "single_forward_gpu_ms" not in r:
+                shape = [[int(r["batch_size"]), int(r["new_tokens"])]]
+                r["single_forward_gpu_ms"] = (r[FORWARD_FIELD] if json.loads(r["forwards"]) == shape
+                                               and float(r["prefill_forward_passes"]) == 1 else "")
+        metrics = ["single_forward_gpu_ms", FORWARD_FIELD, "server_first_token_ms",
+                   "client_latency_ms", "gpu_tokens_per_second", "prefill_forward_passes"]
+        metrics.extend(k for k in ("serial_gpu_ms", "speedup") if any(k in r for r in rows))
+        summaries = []
+        for size in sizes:
+            selected = [r for r in rows if int(r["batch_size"]) == size]
+            summaries.extend(dict(batch_size=size, **item)
+                             for item in summarize_rows(selected, config, metrics))
+    else:
+        summaries = summarize_rows(rows, config, metrics)
     outputs = [("summary.csv", summaries)]
     if any(r.get("environment_valid") for r in rows):
         outputs.append(("all_cache_valid_summary.csv", summarize_rows(rows, config, metrics, "cache_valid")))
@@ -120,6 +139,27 @@ def analyze(directory, no_plot=False):
             import matplotlib.pyplot as plt
         except ImportError:
             print("CSV analysis complete; plot unavailable: install matplotlib and rerun analyze.", file=sys.stderr)
+            return
+        if batched:
+            # 横轴直接比较相同 P、S 的 batch size，避免把不同 B 混在一条线上。
+            for metric, name in (("server_first_token_ms", "latency"), ("single_forward_gpu_ms", "timing")):
+                groups = config["arguments"]["groups"]
+                fig, axes = plt.subplots(1, len(groups), squeeze=False, figsize=(6*len(groups), 4))
+                for group, ax in zip(groups, axes.flat):
+                    for p in config["arguments"]["prefix_lengths"]:
+                        for s in config["arguments"]["suffix_lengths"]:
+                            data = sorted((r for r in summaries if r["metric"] == metric and r["complete"]
+                                           and (r["prefix_length"], r["suffix_length"], r["group"]) == (p,s,group)),
+                                          key=lambda r: r["batch_size"])
+                            if data:
+                                ax.plot([r["batch_size"] for r in data], [r["median"] for r in data],
+                                        "o-", label=f"P={p}, S={s}")
+                    ax.set(title=group, xlabel="Batch size", ylabel=metric, xticks=sorted(sizes))
+                    if ax.lines:
+                        ax.legend(fontsize="small")
+                fig.tight_layout()
+                fig.savefig(directory / (name + ".png"), dpi=160)
+                plt.close(fig)
             return
         suffixes = config["arguments"]["suffix_lengths"]
         prefixes = config["arguments"]["prefix_lengths"]

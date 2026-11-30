@@ -306,3 +306,13 @@ Graph 桶由正式测量的逻辑 forward 长度生成：L1/L2 为 S，cold 为�
 CSV 另记录 load_format、routing、prefill_graph；历史 CSV 缺失时为 unknown，不补成新默认。mode 标记同时显示在新图表中。
 
 inputs.json 的 schema_version=2 保存 prefix_unit、suffix_unit 和各组合长度/哈希。将对应 unit 重复并截取到 P/S 即可重建原始请求；不再按每个组合重复保存完整长前缀。
+
+## 独立请求合批
+
+`run_all.py <模型配置> --batch-sizes 1 2 4` 比较每条请求 P、S 相同的独立输入。省略该项或只传 1 时仍走原有单请求流程。支持 native 和 docker，已启动的服务也可以通过 `run_experiment.py run` 测量，需提供本机可读取的实时 `--server-artifacts`（含 server.log），服务请求槽数应等于最大 B。模型专属的对齐、缓存和并行参数由对应配置决定。
+
+每条输入从第一个普通 token 就不同，构造方式和哈希保存在 inputs.json。cold 整批清缓存并计算 B×(P+S)。独立 L1 预热每个成员的 P，再计算 B×S，每个响应都要报告恰好 P 个 device 命中。默认一组 P 只准备一次所有独立前缀，跨 S 和重复复用。L1 的合批计算量须放入一个 chunk；cold 超过 chunk 时保留真实的多次 forward。最大上下文约束按单条检查，KV 池按整批需求规划。
+
+每个正式轮次把 B 条输入放进同一次 `POST /generate`，不同 B 轮换测量。实际调度由服务端决定，`samples.csv` 中的 `forwards` 是服务端逐步记录的 [序列数, 新 token 数]。`single_forward_gpu_ms` 只在调度形状恰好是一次 [B, 总新 token 数]，且逐 rank 的 forward 次数相符时有值。`prefill_forward_gpu_ms` 保留整个测量窗口的 GPU 时间，分块时为各步累计值。`timing.png` 和 summary.csv 的 `single_forward_gpu_ms` 行使用单次 forward 样本。每个组合报告中位数和 P95，超出 chunk 的组合没有单次耗时。
+
+`members` 逐条保存请求 ID、GPU 命中数、输出和服务端 TTFT。`server_first_token_ms` 是批内成员 TTFT 中位数，`client_latency_ms` 是收到完整响应的耗时。GPU 时间取最慢 rank 的累计 extend 时间；`rank-metrics.jsonl` 保存逐 rank 计数和计时证据。

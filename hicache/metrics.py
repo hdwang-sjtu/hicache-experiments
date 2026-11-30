@@ -117,19 +117,20 @@ def graph_error(deltas, mode):
     return ''
 
 
-def metric_delta(before, after, *, p, s, group, chunk, state, gpu_timing=True, hierarchical=True):
+def metric_delta(before, after, *, p, s, group, chunk, state, gpu_timing=True, hierarchical=True,
+                 batch_size=1, observed_passes=None):
     """只接受与本次输入、缓存层级和实际池大小一致的累计差值。
 
     服务必须独占且单请求；计数差值本身没有 request ID。Cold 计算 P+S，
     命中后计算 S；各 rank 的逻辑 token 应相同，物理传输量分别检查。
     """
-    compute = p + s if group == 'cold' else s
+    compute = batch_size * (p + s if group == 'cold' else s)
     if not hierarchical and group == 'l2':
         raise RuntimeError('仅 GPU 缓存不支持 L2')
     expected = dict(kv_tokens=p if group == 'l2' else 0) if hierarchical else {}
     if gpu_timing:
-        expected.update(passes=math.ceil(compute / chunk), compute=compute, input=compute,
-                        device=p if group == 'l1' else 0, host=p if group == 'l2' else 0, storage=0)
+        expected.update(passes=observed_passes if observed_passes is not None else math.ceil(compute / chunk), compute=compute, input=compute,
+                        device=batch_size * p if group == 'l1' else 0, host=p if group == 'l2' else 0, storage=0)
     deltas, pending = {}, []
     states = rank_states(state, len(before))
     if set(before) != set(after):

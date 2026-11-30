@@ -16,6 +16,7 @@ L2 先确认 CPU 备份完成，再通过实验接口逐出 GPU。
 
 import argparse
 import csv
+from contextlib import contextmanager
 from functools import partial
 import hashlib
 import importlib.metadata
@@ -190,6 +191,8 @@ class Client:
     def generate(self, ids, output_length, stage, *, skip_cache_insert=False):
         """直接发送 token IDs，避免聊天模板或重新分词改变精确输入长度。"""
         request_id = "cache-exp-" + uuid.uuid4().hex
+        if ids and isinstance(ids[0], list):
+            request_id = [f"{request_id}-{i}" for i in range(len(ids))]
         response, elapsed = self.request(
             "/generate",
             dict(
@@ -248,9 +251,10 @@ def validate(response, p, s, output_length, group):
     return errors, details
 
 
-def prepare_prefix(client, case):
+def prepare_prefix(client, case, *, flush=True):
     """清空后只计算 P；返回可在多个 S/重复间核对的稳定池占用基线。"""
-    client.flush()
+    if flush:
+        client.flush()
     p = len(case['prefix'])
     reader = getattr(client, 'rank_metrics', None)
     if reader:
@@ -298,6 +302,21 @@ def check_reused_prefix(client, case, baseline, after):
                 raise RuntimeError(f'rank={rank} 压缩/滑窗/请求槽未回到 P 基线')
 
 
+@contextmanager
+def profile_window(client, enabled, label):
+    if enabled:
+        client.request("/start_profile", dict(
+            output_dir=str(client.profile_dir), activities=["CPU", "GPU"],
+            with_stack=False, record_shapes=False, detailed_annotations=True,
+            profile_id=f"{label}-{uuid.uuid4().hex[:8]}",
+        ), stage="profile_start", parse_json=False)
+    try:
+        yield
+    finally:
+        if enabled:
+            client.request("/stop_profile", {}, stage="profile_stop", parse_json=False)
+
+
 def execute_sample(client, case, group, output_length, stage="measure", *, baseline=None):
     """测量 P+S；复用时只恢复/降级 P，独立模式则逐次清空和准备。
 
@@ -332,20 +351,10 @@ def execute_sample(client, case, group, output_length, stage="measure", *, basel
     # 无论哪一组，发送的测量输入都完全相同。
     # 只采集 measure，请求预热、备份和 demote 都在 Profiler 区间外。
     profiled = stage == "measure" and bool(getattr(client, "profile_dir", None))
-    if profiled:
-        client.request("/start_profile", dict(
-            output_dir=str(client.profile_dir), activities=["CPU", "GPU"],
-            with_stack=False, record_shapes=False,
-            profile_id=f"{case['id']}-{group}-{uuid.uuid4().hex[:8]}",
-            detailed_annotations=True,
-        ), stage="profile_start", parse_json=False)
-    try:
+    with profile_window(client, profiled, f"{case['id']}-{group}"):
         result, elapsed, rid = client.generate(
             case["prefix"] + case["suffix"], output_length, stage, skip_cache_insert=baseline is not None)
         window = dict(getattr(client, "last_request_window", None) or {})
-    finally:
-        if profiled:
-            client.request("/stop_profile", {}, stage="profile_stop", parse_json=False)
     errors, hits = validate(result, p, s, output_length, group)
     extra = {}
     if before_state is not None:
@@ -421,7 +430,7 @@ def execute_sample(client, case, group, output_length, stage="measure", *, basel
     return row
 
 
-def check_server(info, cases, output_length, groups=None):
+def check_server(info, cases, output_length, groups=None, batch_size=1):
     """开始采样前检查服务配置、上下文长度、页对齐和可见的 KV 容量。"""
     # 单请求使各 rank 的累计指标差值可以归属到当前测量请求。
     required = dict(
@@ -429,7 +438,7 @@ def check_server(info, cases, output_length, groups=None):
         disable_radix_cache=False,
         pp_size=1,
         dp_size=1,
-        max_running_requests=1,
+        max_running_requests=batch_size,
     )
     for key, expected in required.items():
         if info.get(key) != expected:
@@ -463,7 +472,7 @@ def check_server(info, cases, output_length, groups=None):
         if p % page or p + s + output_length > context:
             raise ValueError(f"{case['id']}: prefix must be page aligned; total length must fit context")
         capacity = info.get("max_total_num_tokens", info.get("max_total_tokens"))
-        if isinstance(capacity, int) and p + s + output_length > capacity:
+        if isinstance(capacity, int) and batch_size * math.ceil((p + s + output_length) / page) * page > capacity:
             raise ValueError(f"{case['id']}: input and output exceed KV capacity {capacity}")
 
 
@@ -602,6 +611,10 @@ def run(args):
         }
         text = Path(args.text_file).read_text() if args.text_file else TEXT
         cases, manifest = make_cases(tokenizer, args.prefix_lengths, args.suffix_lengths, text)
+        batched = max(args.batch_sizes) > 1
+        if batched:
+            from hicache.batches import independent_inputs, run_batches, BATCH_FIELDS
+            members = independent_inputs(tokenizer, cases, manifest, max(args.batch_sizes))
         write_json(directory / "inputs.json", manifest)
         with (directory / "responses.jsonl").open("w") as events:
             client = Client(args.base_url, args.timeout, events)
@@ -634,7 +647,7 @@ def run(args):
                 model=model_info.get("model_path", info.get("model_path")),
             )
             # 4. 按实际服务配置检查输入是否合法，再进入测量。
-            check_server(info, cases, args.output_length, args.groups)
+            check_server(info, cases, args.output_length, args.groups, max(args.batch_sizes))
             graph_config = info.get('cuda_graph_config') or {}
             actual_graph = graph_config.get('prefill', {}).get('backend', info.get('cuda_graph_backend_prefill'))
             requested_graph = getattr(args, 'prefill_graph', None)
@@ -706,9 +719,14 @@ def run(args):
             write_json(config_path, config)
             # 5. 逐个写入测量样本；预热和准备请求只出现在原始响应日志中。
             with (directory / "samples.csv").open("w", newline="") as file:
-                writer = csv.DictWriter(file, fieldnames=FIELDS)
+                writer = csv.DictWriter(file, fieldnames=BATCH_FIELDS if batched else FIELDS)
                 writer.writeheader()
-                run_samples(client, cases, args, writer, file, common)
+                if batched:
+                    if not launch_dir or not (Path(launch_dir) / "server.log").is_file():
+                        raise ValueError("合批调度验证需要 --server-artifacts 指向包含 server.log 的目录")
+                    run_batches(client, members, args, writer, file, Path(launch_dir) / "server.log")
+                else:
+                    run_samples(client, cases, args, writer, file, common)
             config["status"] = "complete"
     except BaseException as exc:
         config.update(

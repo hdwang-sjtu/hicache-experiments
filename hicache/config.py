@@ -195,6 +195,9 @@ def forward_chunks(tokens, chunk):
 
 def configure_graph(server, test):
     """捕获正式请求所需的精确 token 桶；reference/prepare 允许 eager。"""
+    sizes = [positive_length(v) for v in test.get("batch-sizes", [1])]
+    if max(sizes) > 1:
+        server["max-running-requests"] = max(sizes)
     if server["cuda-graph-backend-prefill"] == "disabled":
         server.pop("cuda-graph-bs-prefill", None)
         return
@@ -209,7 +212,10 @@ def configure_graph(server, test):
             for group in test["groups"]:
                 if group != "cold" and s > chunk:
                     raise ValueError("L1/L2 的 S 不能超过 chunk")
-                buckets.update(forward_chunks(p + s if group == "cold" else s, chunk))
+                per_request = p + s if group == "cold" else s
+                # 每个捕获桶按一次 forward 计算的新 token 数规划。
+                for size in sizes:
+                    buckets.update(forward_chunks(size * per_request, chunk))
     if not buckets:
         raise ValueError("Graph 实验网格不能为空")
     server["cuda-graph-bs-prefill"] = sorted(buckets)
@@ -229,6 +235,8 @@ def build_run_parser():
     )
     add("--tokenizer", required=True, help="与服务端模型匹配的本地 tokenizer 目录")
     add("--output-dir", required=True, help="本次结果目录，不可覆盖已有测量")
+    add("--batch-sizes", nargs="+", type=positive_length, default=[1],
+        help="每批独立等长请求数；统计各 B 实际同一次 forward 的 GPU 时间")
     add("--server-artifacts", help="可选：客户端可读的服务启动记录目录或其副本（含 launch.json）")
     add(
         "--prefix-lengths", nargs="+", type=positive_length,
@@ -282,8 +290,11 @@ def normalize_run_args(parser, args):
         parser.error("--server-profile-dir 只能与 --profile 一起使用")
     if args.telemetry_same_host and not args.telemetry_dir:
         parser.error("--telemetry-same-host 需要 --telemetry-dir")
-    for key in ("prefix_lengths", "suffix_lengths", "groups"):
+    for key in ("prefix_lengths", "suffix_lengths", "groups", "batch_sizes"):
         setattr(args, key, list(dict.fromkeys(getattr(args, key))))
+    if max(args.batch_sizes) > 1:
+        if "l2" in args.groups or not args.gpu_timing or args.output_length != 1:
+            parser.error("合批实验支持 cold/L1，要求 GPU 计时且输出 1 token")
     args.max_attempts = args.max_attempts or args.repeats * 3
     if args.max_attempts < args.repeats:
         parser.error("--max-attempts must be at least --repeats")
